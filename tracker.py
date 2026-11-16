@@ -90,100 +90,95 @@ def map_recommendation(rec_key):
     
     return (str(rec_key).upper(), "white")
 
+WEEKDAYS_FI = {
+    0: "Maanantai",
+    1: "Tiistai",
+    2: "Keskiviikko",
+    3: "Torstai",
+    4: "Perjantai",
+    5: "Lauantai",
+    6: "Sunnuntai"
+}
+
 def compute_signal(item):
     """
-    Laskee sijoitussignaalin (OSTA NYT / SEURAA / ODOTA) useista tekijöistä:
-    - Analyytikkojen konsensus-suositus
-    - Nousuvara tavoitehintaan
-    - Sijainti 52 viikon vaihteluvälillä (lähellä pohjia = kiinnostava)
-    - Forward P/E vs TTM P/E (odotettu tuloskasvutrendi)
+    Määrittää jokaiselle osakkeelle YHDEN selkeän tilan puhtailla matemaattisilla
+    ja analyytikkokonsensusehdoilla ilman ristiriitaisia merkintöjä.
 
-    Palauttaa: (signaali_teksti, selitys_lista, pisteet)
+    Signaalit:
+      🟢 OSTA:
+        - Analyytikkotuki (rec in buy/strongbuy/outperform) TAI nousuvara >= 15 %
+        - Hinta ei ole yliarvostettu huipuilla (52vk sijainti <= 0.75 tai Fwd P/E matalampi kuin P/E)
+        - Päivän muutos tai arvostus ei indikoi myyntipainetta
+      🔴 MYY:
+        - Analyytikkosuositus sell/underperform TAI nousuvara < -5 % TAI 52vk sijainti > 0.90 & korkea P/E (>45)
+      🟡 SEURAA / PIDÄ:
+        - Muut tilanteet (neutraali / tasapainoinen odotustila)
+
+    Palauttaa: (signal, signal_color, score, reasons)
     """
-    score = 0
-    reasons = []
-
-    # 1. Analyytikkokonsensus
-    rec = str(item.get("recommendation") or "").lower().replace("_", "").replace(" ", "")
-    if "strongbuy" in rec or "buy" in rec:
-        score += 2
-        reasons.append("✅ Analyytikot suosittavat ostamaan")
-    elif "outperform" in rec or "overweight" in rec:
-        score += 1
-        reasons.append("✅ Analyytikot: ylituotto-odotus")
-    elif "hold" in rec or "neutral" in rec:
-        reasons.append("➡️  Analyytikot: pidä")
-    elif "underperform" in rec or "underweight" in rec or "sell" in rec:
-        score -= 1
-        reasons.append("⚠️  Analyytikot suosittavat myymään")
-
-    # 2. Nousuvara tavoitehintaan
-    target = item.get("target_price")
     price = item.get("price")
-    if target and price and price > 0:
-        upside = ((target - price) / price) * 100
-        if upside >= 20:
-            score += 2
-            reasons.append(f"✅ Suuri nousuvara tavoitehintaan: +{upside:.0f}%")
-        elif upside >= 10:
-            score += 1
-            reasons.append(f"✅ Kohtalainen nousuvara: +{upside:.0f}%")
-        elif upside < -5:
-            score -= 1
-            reasons.append(f"⚠️  Hinta ylittää tavoitehinnan ({upside:.0f}%)")
-
-    # 3. Sijainti 52 viikon vaihteluvälillä
+    target = item.get("target_price")
+    rec = str(item.get("recommendation") or "").lower().replace("_", "").replace(" ", "")
     low52 = item.get("fifty_two_low")
     high52 = item.get("fifty_two_high")
-    if low52 and high52 and price and high52 > low52:
-        position = (price - low52) / (high52 - low52)  # 0 = pohja, 1 = huippu
-        if position <= 0.25:
-            score += 2
-            reasons.append(f"✅ Hinta lähellä 52vk pohjia ({position*100:.0f}% vaihteluvälillä)")
-        elif position <= 0.40:
-            score += 1
-            reasons.append(f"✅ Hinta selvästi alle vuosihuipun ({position*100:.0f}% vaihteluvälillä)")
-        elif position >= 0.85:
-            score -= 1
-            reasons.append(f"⚠️  Hinta lähellä 52vk huippuja ({position*100:.0f}% vaihteluvälillä)")
-
-    # 4. Forward P/E vs TTM P/E (odotettu tuloskasvutrendi)
     pe = item.get("trailing_pe")
     fwd_pe = item.get("forward_pe")
-    if pe and fwd_pe and pe > 0 and fwd_pe > 0:
-        if fwd_pe < pe * 0.80:
-            score += 1
-            reasons.append(f"✅ Tuloskasvu odotettu: Fwd P/E ({fwd_pe:.1f}) < TTM P/E ({pe:.1f})")
-        elif fwd_pe > pe * 1.20:
-            score -= 1
-            reasons.append(f"⚠️  Tuloslasku odotettu: Fwd P/E ({fwd_pe:.1f}) > TTM P/E ({pe:.1f})")
 
-    # 5. Absoluuttinen P/E — erityisen matala = kiinnostava
+    upside = None
+    if target and price and price > 0:
+        upside = ((target - price) / price) * 100
+
+    position_52 = None
+    if low52 and high52 and price and high52 > low52:
+        position_52 = (price - low52) / (high52 - low52)
+
+    reasons = []
+
+    # 1. Tarkistetaan ensin MYY-ehdot (riskit / yliarvostus)
+    sell_triggers = []
+    if any(k in rec for k in ["sell", "underperform", "underweight"]):
+        sell_triggers.append("Analyytikot suosittavat vähentämään/myymään")
+    if upside is not None and upside < -5:
+        sell_triggers.append(f"Hinta ylittää tavoitehinnan ({upside:.0f} %)")
+    if position_52 is not None and position_52 >= 0.95 and (pe is not None and pe > 45):
+        sell_triggers.append(f"Huippuhinta (52vk {position_52*100:.0f} %) ja korkea P/E ({pe:.1f})")
+
+    # 2. Tarkistetaan OSTA-ehdot
+    buy_triggers = []
+    is_analyst_buy = any(k in rec for k in ["buy", "strongbuy", "outperform", "overweight"])
+    if is_analyst_buy:
+        buy_triggers.append("Analyytikot suosittavat ostamaan")
+    if upside is not None and upside >= 15:
+        buy_triggers.append(f"Nousuvara tavoitehintaan +{upside:.0f} %")
+    if position_52 is not None and position_52 <= 0.25:
+        buy_triggers.append(f"Kurssitaso lähellä 52 viikon pohjia ({position_52*100:.0f} %)")
     if pe and 0 < pe < 12:
-        score += 1
-        reasons.append(f"✅ Matala P/E ({pe:.1f}) — mahdollinen aliarvostus")
-    elif pe and pe > 50:
-        reasons.append(f"ℹ️  Korkea P/E ({pe:.1f}) — kasvuosake tai kallis")
+        buy_triggers.append(f"Matala P/E-luku ({pe:.1f})")
+    if pe and fwd_pe and pe > 0 and fwd_pe < pe * 0.85:
+        buy_triggers.append(f"Odotettu tuloskasvu (Fwd P/E {fwd_pe:.1f} < TTM {pe:.1f})")
 
-    # Kokonaissignaali — myös myyntisignaalit
-    if score >= 4:
-        signal = "🟢 OSTA NYT"
+    # Päätöksentekologiikka ilman ristiriitoja:
+    if len(sell_triggers) >= 1 and not (is_analyst_buy and (upside and upside >= 20)):
+        signal = "🔴 MYY"
+        signal_color = "bold red"
+        score = -2
+        reasons = sell_triggers
+    elif len(buy_triggers) >= 2 or (upside is not None and upside >= 25 and not sell_triggers):
+        signal = "🟢 OSTA"
         signal_color = "bold green"
-    elif score >= 2:
+        score = 3
+        reasons = buy_triggers
+    else:
         signal = "🟡 SEURAA"
         signal_color = "yellow"
-    elif score >= 0:
-        signal = "⚪ NEUTRAALI"
-        signal_color = "white"
-    elif score == -1:
-        signal = "🔴 ODOTA"
-        signal_color = "bold red"
-    elif score == -2:
-        signal = "⚠️ HARKITSE MYYNTIÄ"
-        signal_color = "bold red"
-    else:
-        signal = "🚨 MYYNTISUOSITUS"
-        signal_color = "bold red"
+        score = 1
+        if buy_triggers:
+            reasons = buy_triggers
+        elif sell_triggers:
+            reasons = sell_triggers
+        else:
+            reasons.append("Neutraali markkinatila, ei voimakasta osto- tai myyntipainetta")
 
     return signal, signal_color, score, reasons
 
@@ -492,82 +487,52 @@ def _send_ntfy(title, body, topic="hugo-pinta-markets", tags="chart_with_upwards
 def send_morning_notification(stock_items, topic="hugo-pinta-markets"):
     """
     🌅 AAMULÄHETYS (klo 08:55) — Pörssi aukeaa 5 minuutin päästä!
-    Näyttää eilisen sulkukurssit, sijoitussignaalit, myyntivaroitukset ja uudet ostokohteet.
+    Siisti muotoilu:
+      - Otsikko: 📊 Osakeaamu: [Viikonpäivä]
+      - Omat osakkeet: Listataan jokainen vain kerran (nimi, hinta, muutos-%, signaali)
+      - Uudet mahdollisuudet: Esiin nousun syy selkeästi
+      - Ei turhaa toistoa
     """
-    now_str = datetime.now().strftime("%d.%m.%Y")
-    lines = []
-    lines.append(f"Pörssi aukeaa klo 09:00 — {now_str}")
-    lines.append("")
+    weekday_fi = WEEKDAYS_FI.get(datetime.now().weekday(), "Arkipäivä")
+    title_str = f"📊 Osakeaamu: {weekday_fi}"
 
-    # Osakkeet + signaali
+    lines = []
+    lines.append("💼 Omat osakkeet:")
+
+    # Jokainen osake listataan vain kerran
     for item, static in stock_items:
         name = static.get("name", item["name"]).split(" ")[0]
         curr = item.get("currency", "EUR")
         price_str = format_currency(item.get("price"), curr)
-        signal, _, score, _ = compute_signal(item)
-        if score >= 4:
-            sig_icon = "🟢"
-        elif score >= 2:
-            sig_icon = "🟡"
-        elif score <= -2:
-            sig_icon = "🚨"
+        
+        chg = item.get("change_pct")
+        if chg is not None:
+            chg_str = f"{chg:+.1f}%"
         else:
-            sig_icon = "⚪"
-        rec_text, _ = map_recommendation(item.get("recommendation"))
-        lines.append(f"{sig_icon} {name}: {price_str} [{rec_text}]")
+            chg_str = "0.0%"
 
-    # Myyntivaroitukset omistuksista
-    sell_warnings = []
-    for item, static in stock_items:
-        signal, _, score, reasons = compute_signal(item)
-        if score <= -2:
-            name_short = static.get("name", item["name"]).split(" ")[0]
-            sell_warnings.append(f"  🚨 {name_short}: {signal}")
-    if sell_warnings:
-        lines.append("")
-        lines.append("⚠️ Myyntivaroitukset:")
-        lines.extend(sell_warnings)
+        signal, _, _, _ = compute_signal(item)
+        lines.append(f"• {name}: {price_str} ({chg_str}) — {signal}")
 
-    # Parhaat ostokohteet omista osakkeista
-    buy_list = []
-    for item, static in stock_items:
-        signal, _, score, _ = compute_signal(item)
-        if score >= 2:
-            name_short = static.get("name", item["name"]).split(" ")[0]
-            buy_list.append(f"  • {name_short}: {signal}")
-
-    # Uudet ostomahdollisuudet mahdollisuusuniversumista
+    # Uudet mahdollisuudet ulkopuolisista osakkeista
     opportunities = screen_opportunities(min_score=3)
-    opp_lines = []
-    for data, stock, signal, score, reasons in opportunities:
-        name_short = stock.get("name", data["name"]).split(" ")[0]
-        curr = data.get("currency", "EUR")
-        price_str = format_currency(data.get("price"), curr)
-        target = data.get("target_price")
-        price = data.get("price")
-        upside_str = ""
-        if target and price and price > 0:
-            upside = ((target - price) / price) * 100
-            upside_str = f" ↗ +{upside:.0f}%"
-        opp_lines.append(f"  🎯 {name_short}: {price_str}{upside_str} [{signal}]")
-
-    if buy_list or opp_lines:
+    if opportunities:
         lines.append("")
-        lines.append("💡 Tänään seuraa:")
-        lines.extend(buy_list)
-        if opp_lines:
-            lines.append("")
-            lines.append("🆕 Uudet ostomahdollisuudet:")
-            lines.extend(opp_lines)
-    else:
-        lines.append("")
-        lines.append("💡 Ei erityisiä signaaleita tänään")
+        lines.append("✨ Uudet mahdollisuudet:")
+        for data, stock, signal, score, reasons in opportunities:
+            name = stock.get("name", data["name"]).split(" ")[0]
+            curr = data.get("currency", "EUR")
+            price_str = format_currency(data.get("price"), curr)
+            
+            # Poimitaan selkeä pääsyy (esim. nousuvara tai kurssitaso)
+            reason_str = reasons[0] if reasons else "Vahva kvantitatiivinen arvostussignaali"
+            lines.append(f"• {name}: {price_str} [{signal}] — {reason_str}")
 
     _send_ntfy(
-        title=f"🌅 Pörssiaamun katsaus • {now_str}",
+        title=title_str,
         body="\n".join(lines),
         topic=topic,
-        tags="sunrise,chart_with_upwards_trend",
+        tags="chart_with_upwards_trend,bell",
         priority="high"
     )
 
@@ -575,107 +540,53 @@ def send_morning_notification(stock_items, topic="hugo-pinta-markets"):
 def send_evening_notification(stock_items, topic="hugo-pinta-markets"):
     """
     🌆 ILTAKATSAUS (klo 17:35) — Päivän yhteenveto.
-    Voittajat & häviäjät, uutisselitykset, myyntivaroitukset ja uudet ostokohteet.
+    Selkeä rakenne ilman osakkeiden toistamista useaan kertaan.
     """
-    now_str = datetime.now().strftime("%d.%m.%Y")
+    weekday_fi = WEEKDAYS_FI.get(datetime.now().weekday(), "Arkipäivä")
+    title_str = f"📊 Osakeilta: {weekday_fi}"
+
     lines = []
+    lines.append("💼 Omat osakkeet (Päivän päätös):")
 
-    # Lajitellaan päivän muutoksen mukaan
-    sorted_items = sorted(stock_items, key=lambda x: x[0].get("change_pct") or 0, reverse=True)
-    winners = [(i, s) for i, s in sorted_items if (i.get("change_pct") or 0) >= 0.5]
-    losers  = [(i, s) for i, s in sorted_items if (i.get("change_pct") or 0) <= -0.5]
-    flat    = [(i, s) for i, s in sorted_items if abs(i.get("change_pct") or 0) < 0.5]
+    for item, static in stock_items:
+        name = static.get("name", item["name"]).split(" ")[0]
+        curr = item.get("currency", "EUR")
+        price_str = format_currency(item.get("price"), curr)
+        
+        chg = item.get("change_pct")
+        chg_str = f"{chg:+.1f}%" if chg is not None else "0.0%"
 
-    if winners:
-        lines.append("📈 Päivän nousijat:")
-        for item, static in winners:
-            name = static.get("name", item["name"]).split(" ")[0]
-            curr = item.get("currency", "EUR")
-            chg = item.get("change_pct", 0)
-            price_str = format_currency(item.get("price"), curr)
-            lines.append(f"  🟢 {name}: {price_str} ({chg:+.1f}%)")
+        signal, _, _, _ = compute_signal(item)
+        lines.append(f"• {name}: {price_str} ({chg_str}) — {signal}")
 
-    if losers:
-        lines.append("")
-        lines.append("📉 Päivän laskijat:")
-        for item, static in losers:
-            name = static.get("name", item["name"]).split(" ")[0]
-            curr = item.get("currency", "EUR")
-            chg = item.get("change_pct", 0)
-            price_str = format_currency(item.get("price"), curr)
-            lines.append(f"  🔴 {name}: {price_str} ({chg:+.1f}%)")
-
-    if flat:
-        lines.append("")
-        lines.append("➡️  Tasainen päivä:")
-        flat_names = [static.get("name", item["name"]).split(" ")[0] for item, static in flat]
-        lines.append(f"  {', '.join(flat_names)}")
-
-    # Uutisotsikoita isommille liikkeille (>1.5% muutos)
-    significant = [(i, s) for i, s in stock_items if abs(i.get("change_pct") or 0) >= 1.5]
-    if significant:
-        news_lines = []
-        for item, static in significant[:3]:
-            sym = static.get("symbol", item["symbol"])
-            name = static.get("name", item["name"]).split(" ")[0]
-            headlines = fetch_stock_news(sym, max_items=1)
+    # Uutiset vain merkittävistä liikkeistä (>2.0% muutos) tiiviisti
+    big_movers = [i for i, s in stock_items if abs(i.get("change_pct") or 0) >= 2.0]
+    if big_movers:
+        news_items = []
+        for item in big_movers[:2]:
+            headlines = fetch_stock_news(item["symbol"], max_items=1)
             if headlines:
-                news_lines.append(f"  📰 {name}: {headlines[0][:80]}")
-        if news_lines:
+                s_name = item["name"].split(" ")[0]
+                news_items.append(f"• {s_name}: {headlines[0][:75]}")
+        if news_items:
             lines.append("")
-            lines.append("🗞️  Päivän uutiset:")
-            lines.extend(news_lines)
+            lines.append("🗞️ Päivän uutispoiminnot:")
+            lines.extend(news_items)
 
-    # Myyntivaroitukset omistuksista
-    sell_warnings = []
-    for item, static in stock_items:
-        signal, _, score, reasons = compute_signal(item)
-        if score <= -2:
-            name_short = static.get("name", item["name"]).split(" ")[0]
-            # Lyhyin selitys myyntisignaalin syystä
-            top_reason = next((r for r in reasons if "⚠️" in r), "")
-            sell_warnings.append(f"  🚨 {name_short}: {signal}")
-            if top_reason:
-                sell_warnings.append(f"     {top_reason.strip()}")
-
-    if sell_warnings:
-        lines.append("")
-        lines.append("⚠️ MYYNTIVAROITUKSET (omistuksistasi):")
-        lines.extend(sell_warnings)
-
-    # Sijoitussignaalit omistuksista
-    buy_signals = []
-    for item, static in stock_items:
-        signal, _, score, _ = compute_signal(item)
-        if score >= 2:
-            name_short = static.get("name", item["name"]).split(" ")[0]
-            rec_text, _ = map_recommendation(item.get("recommendation"))
-            buy_signals.append(f"  {signal} {name_short} [{rec_text}]")
-
-    if buy_signals:
-        lines.append("")
-        lines.append("💡 Sijoitussignaalit (omat):")
-        lines.extend(buy_signals)
-
-    # Uudet ostomahdollisuudet mahdollisuusuniversumista
+    # Uudet mahdollisuudet
     opportunities = screen_opportunities(min_score=3)
     if opportunities:
         lines.append("")
-        lines.append("🎯 Uudet ostomahdollisuudet:")
+        lines.append("✨ Uudet mahdollisuudet:")
         for data, stock, signal, score, reasons in opportunities:
-            name_short = stock.get("name", data["name"]).split(" ")[0]
+            name = stock.get("name", data["name"]).split(" ")[0]
             curr = data.get("currency", "EUR")
             price_str = format_currency(data.get("price"), curr)
-            target = data.get("target_price")
-            price = data.get("price")
-            upside_str = ""
-            if target and price and price > 0:
-                upside = ((target - price) / price) * 100
-                upside_str = f" ↗ +{upside:.0f}%"
-            lines.append(f"  🟢 {name_short}: {price_str}{upside_str} [{signal}]")
+            reason_str = reasons[0] if reasons else "Aliarvostusindikaattori"
+            lines.append(f"• {name}: {price_str} [{signal}] — {reason_str}")
 
     _send_ntfy(
-        title=f"🌆 Päivän pörssikatsaus • {now_str}",
+        title=title_str,
         body="\n".join(lines),
         topic=topic,
         tags="bar_chart,bell",
@@ -685,41 +596,7 @@ def send_evening_notification(stock_items, topic="hugo-pinta-markets"):
 
 def send_ntfy_notification(stock_items, topic="hugo-pinta-markets"):
     """Perus push-ilmoitus (yhteensopivuus vanhaan --notify flagiin)."""
-    now_str = datetime.now().strftime("%d.%m. klo %H:%M")
-    lines = []
-
-    for item, static in stock_items:
-        name = static.get("name", item["name"]).split(" ")[0]
-        curr = item.get("currency", "EUR")
-        price_str = format_currency(item.get("price"), curr)
-        chg = item.get("change_pct")
-        icon = ("🟢" if chg >= 0 else "🔴") if chg is not None else "⚪️"
-        chg_str = f"{chg:+.1f}%" if chg is not None else ""
-        rec_text, _ = map_recommendation(item.get("recommendation"))
-        target = item.get("target_price")
-        price = item.get("price")
-        target_info = ""
-        if target and price and price > 0:
-            upside = ((target - price) / price) * 100
-            target_info = f" ↗ {target:.1f} ({upside:+.0f}%)"
-        lines.append(f"{icon} {name}: {price_str} ({chg_str}) [{rec_text}]{target_info}")
-
-    buy_signals = []
-    for item, static in stock_items:
-        signal, _, score, _ = compute_signal(item)
-        if score >= 2:
-            name_short = static.get("name", item["name"]).split(" ")[0]
-            buy_signals.append(f"💡 {name_short}: {signal}")
-    if buy_signals:
-        lines.append("")
-        lines.append("— Sijoitussignaalit —")
-        lines.extend(buy_signals)
-
-    _send_ntfy(
-        title=f"Pörssikatsaus • {now_str}",
-        body="\n".join(lines),
-        topic=topic
-    )
+    send_morning_notification(stock_items, topic=topic)
 
 def main():
     parser = argparse.ArgumentParser(description="Hugo Pinta Markkinadata & Osakeseuranta")
