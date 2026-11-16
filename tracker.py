@@ -32,7 +32,7 @@ OPPORTUNITY_STOCKS = [
     {"symbol": "FORTUM.HE", "name": "Fortum Oyj", "exchange": "Helsinki (OMXH)"},
     {"symbol": "SAMPO.HE", "name": "Sampo Oyj", "exchange": "Helsinki (OMXH)"},
     {"symbol": "AMD", "name": "AMD", "exchange": "NASDAQ"},
-    {"symbol": "BRKB", "name": "Berkshire Hathaway", "exchange": "NYSE"},
+    {"symbol": "BRK-B", "name": "Berkshire Hathaway", "exchange": "NYSE"},
 ]
 
 def format_currency(val, currency="EUR"):
