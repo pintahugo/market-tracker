@@ -4,7 +4,7 @@ on:
   schedule:
     # Ajetaan joka 15. minuutti arkisin (Ma-Pe) ympäri vuorokauden:
     # - Tunnistaa 23/5 US-sessiot (myös yökauppa klo 04:00 Suomen aikaa) ja hälyttää heti 90+ paikoista
-    # - Lähettää iltakatsauksen klo 20:00 Suomen aikaa (20:00–20:14 ikkunassa)
+    # - Lähettää iltakatsauksen klo 20:00 Suomen aikaa (20:00–20:59 ikkunassa, max 1x/päivä)
     - cron: '*/15 * * * 1-5'
   workflow_dispatch: # Mahdollistaa ajon manuaalisesti yhdellä klikkauksella GitHubista
     inputs:

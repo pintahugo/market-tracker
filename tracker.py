@@ -27,6 +27,7 @@ EXCLUDED_TICKERS = {"INTC"}
 LOCAL_TZ = ZoneInfo("Europe/Helsinki")
 US_ET_TZ = ZoneInfo("America/New_York")
 HISTORY_FILE = Path("alert_history.json")
+EVENING_DIGEST_HISTORY_KEY = "__EVENING_DIGEST__"
 DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
 
 
@@ -826,6 +827,21 @@ def save_alert_history(history: dict[str, dict], path: Optional[Path] = None) ->
     target.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def _local_today_and_now(now_local: Optional[datetime] = None) -> tuple[str, datetime]:
+    now_dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
+    return now_dt.strftime("%Y-%m-%d"), now_dt
+
+
+def _has_sent_today(
+    key: str,
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> bool:
+    today_str, _ = _local_today_and_now(now_local)
+    prev = history.get(key)
+    return bool(prev and prev.get("date") == today_str)
+
+
 def can_send_buy_alert_today(
     ticker: str,
     score: int,
@@ -834,10 +850,7 @@ def can_send_buy_alert_today(
 ) -> bool:
     if score < BUY_SCORE_THRESHOLD:
         return False
-    symbol = ticker.strip().upper()
-    today_str = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ).strftime("%Y-%m-%d")
-    prev = history.get(symbol)
-    return not prev or prev.get("date") != today_str
+    return not _has_sent_today(ticker.strip().upper(), history, now_local)
 
 
 def record_buy_alert_sent(
@@ -846,11 +859,28 @@ def record_buy_alert_sent(
     history: dict[str, dict],
     now_local: Optional[datetime] = None,
 ) -> None:
-    symbol = ticker.strip().upper()
-    now_dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
-    history[symbol] = {
-        "date": now_dt.strftime("%Y-%m-%d"),
+    today_str, now_dt = _local_today_and_now(now_local)
+    history[ticker.strip().upper()] = {
+        "date": today_str,
         "score": int(score),
+        "sent_at": now_dt.isoformat(),
+    }
+
+
+def can_send_evening_digest_today(
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> bool:
+    return not _has_sent_today(EVENING_DIGEST_HISTORY_KEY, history, now_local)
+
+
+def record_evening_digest_sent(
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> None:
+    today_str, now_dt = _local_today_and_now(now_local)
+    history[EVENING_DIGEST_HISTORY_KEY] = {
+        "date": today_str,
         "sent_at": now_dt.isoformat(),
     }
 
@@ -879,9 +909,9 @@ def send_ntfy_message(
 
 
 def is_evening_digest_window(now_local: Optional[datetime] = None) -> bool:
-    """True klo 20:00–20:14 Suomen aikaa."""
+    """True klo 20:00–20:59 Suomen aikaa (EET/EEST)."""
     dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
-    return dt.hour == 20 and dt.minute < 15
+    return dt.hour == 20
 
 
 def run_automatic_bot(
@@ -897,7 +927,8 @@ def run_automatic_bot(
     1) Suodattaa Intelin (INTC) pois.
     2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
        aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
-    3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00 Suomen aikaa.
+    3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
+       (enintään kerran päivässä, paitsi force_evening_digest=True).
     """
     current_local = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
     session_label, session_open, thin_liquidity = get_us_session_info(current_local)
@@ -939,11 +970,16 @@ def run_automatic_bot(
                 record_buy_alert_sent(m.ticker, ev.score, history, current_local)
                 alerts_sent += 1
 
-    save_alert_history(history, hist_target)
+    if alerts_sent:
+        save_alert_history(history, hist_target)
 
-    # B. Automaattinen iltapörssikatsaus klo 20:00 Suomen aikaa
+    # B. Automaattinen iltapörssikatsaus klo 20:00–20:59 Suomen aikaa (max 1x/päivä)
     digest_sent = False
-    if force_evening_digest or is_evening_digest_window(current_local):
+    should_send_digest = force_evening_digest or (
+        is_evening_digest_window(current_local)
+        and can_send_evening_digest_today(history, current_local)
+    )
+    if should_send_digest:
         top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
         lines = [f"Iltakatsaus 20:00 ({session_label}):"]
         if not top_sorted:
@@ -963,7 +999,10 @@ def run_automatic_bot(
             tags=["newspaper"],
             token=token,
         )
+        record_evening_digest_sent(history, current_local)
         digest_sent = True
+
+    save_alert_history(history, hist_target)
 
     print(
         f"🤖 Botti ajettu ({current_local.strftime('%d.%m.%Y %H:%M %Z')} | {session_label}) — "

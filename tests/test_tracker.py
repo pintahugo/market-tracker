@@ -10,10 +10,12 @@ from zoneinfo import ZoneInfo
 
 import tracker
 from tracker import (
+    EVENING_DIGEST_HISTORY_KEY,
     LOCAL_TZ,
     BuyEvaluation,
     StockMetrics,
     can_send_buy_alert_today,
+    can_send_evening_digest_today,
     evaluate_buy_opportunity,
     fetch_watchlist_metrics,
     filter_watchlist,
@@ -24,6 +26,7 @@ from tracker import (
     is_evening_digest_window,
     load_alert_history,
     record_buy_alert_sent,
+    record_evening_digest_sent,
     run_automatic_bot,
     save_alert_history,
     send_ntfy_message,
@@ -229,9 +232,14 @@ class TestWatchlistAndSessions(unittest.TestCase):
 
     def test_is_evening_digest_window(self):
         self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 0, tzinfo=LOCAL_TZ)))
-        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 14, tzinfo=LOCAL_TZ)))
-        self.assertFalse(is_evening_digest_window(datetime(2026, 12, 8, 20, 15, tzinfo=LOCAL_TZ)))
+        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 15, tzinfo=LOCAL_TZ)))
+        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 45, tzinfo=LOCAL_TZ)))
+        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 59, tzinfo=LOCAL_TZ)))
         self.assertFalse(is_evening_digest_window(datetime(2026, 12, 8, 19, 59, tzinfo=LOCAL_TZ)))
+        self.assertFalse(is_evening_digest_window(datetime(2026, 12, 8, 21, 0, tzinfo=LOCAL_TZ)))
+
+        # Kesäaika (EEST = UTC+3) klo 20:45 Suomen aikaa
+        self.assertTrue(is_evening_digest_window(datetime(2026, 7, 8, 17, 45, tzinfo=ZoneInfo("UTC"))))
 
 
 class TestAlertHistoryAndBot(unittest.TestCase):
@@ -267,6 +275,14 @@ class TestAlertHistoryAndBot(unittest.TestCase):
             reloaded = load_alert_history(hist_path)
             self.assertFalse(can_send_buy_alert_today("msft", 98, reloaded, day1))
             self.assertTrue(can_send_buy_alert_today("MSFT", 95, reloaded, day2))
+
+            # Iltakatsauksen deduplikointi
+            self.assertTrue(can_send_evening_digest_today(reloaded, day1))
+            record_evening_digest_sent(reloaded, day1)
+            save_alert_history(reloaded, hist_path)
+            reloaded2 = load_alert_history(hist_path)
+            self.assertFalse(can_send_evening_digest_today(reloaded2, datetime(2026, 12, 8, 20, 45, tzinfo=LOCAL_TZ)))
+            self.assertTrue(can_send_evening_digest_today(reloaded2, datetime(2026, 12, 9, 20, 0, tzinfo=LOCAL_TZ)))
 
     def test_load_corrupt_history_returns_empty_dict(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -333,7 +349,7 @@ class TestAlertHistoryAndBot(unittest.TestCase):
             self.assertIn("MSFT", saved)
             self.assertNotIn("INTC", saved)
 
-    def test_run_automatic_bot_2000_sends_evening_digest(self):
+    def test_run_automatic_bot_2045_delayed_digest_and_same_day_dedup_and_force_bypass(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             hist_path = Path(tmpdir) / "alert_history.json"
             watch_stock = StockMetrics(
@@ -346,13 +362,15 @@ class TestAlertHistoryAndBot(unittest.TestCase):
                 fcf_positive=True,
                 above_sma200=False,
             )
-            eight_pm = datetime(2026, 12, 8, 20, 5, tzinfo=LOCAL_TZ)
+            delayed_2045 = datetime(2026, 12, 8, 20, 45, tzinfo=LOCAL_TZ)
+            later_2055 = datetime(2026, 12, 8, 20, 55, tzinfo=LOCAL_TZ)
 
             with patch.object(tracker, "send_ntfy_message") as mock_send:
+                # 1) Viivästynyt ajo klo 20:45 lähettää iltakatsauksen ja tallentaa historian
                 run_automatic_bot(
                     topic_url="https://ntfy.sh/test",
                     stocks=[watch_stock],
-                    now_local=eight_pm,
+                    now_local=delayed_2045,
                     history_path=hist_path,
                 )
                 self.assertEqual(mock_send.call_count, 1)
@@ -360,6 +378,29 @@ class TestAlertHistoryAndBot(unittest.TestCase):
                 self.assertEqual(kwargs["title"], "Iltapörssikatsaus (20:00)")
                 self.assertIn("NVDA:", kwargs["body"])
                 self.assertIn("Pääsessio", kwargs["body"])
+
+                # 2) Uusi ajo klo 20:55 samana päivänä estyy deduplikoinnilla
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[watch_stock],
+                    now_local=later_2055,
+                    history_path=hist_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+
+                # 3) force_evening_digest=True ohittaa saman päivän eston
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[watch_stock],
+                    force_evening_digest=True,
+                    now_local=later_2055,
+                    history_path=hist_path,
+                )
+                self.assertEqual(mock_send.call_count, 2)
+
+            saved = json.loads(hist_path.read_text(encoding="utf-8"))
+            self.assertIn(EVENING_DIGEST_HISTORY_KEY, saved)
+            self.assertEqual(saved[EVENING_DIGEST_HISTORY_KEY]["date"], "2026-12-08")
 
     def test_run_automatic_bot_skips_buy_alerts_in_maintenance_window(self):
         with tempfile.TemporaryDirectory() as tmpdir:
