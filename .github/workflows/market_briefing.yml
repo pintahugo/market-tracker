@@ -2,13 +2,24 @@ name: Päivittäinen Pörssikatsaus (Push-ilmoitus)
 
 on:
   schedule:
-    # 🌅 AAMULÄHETYS — Ma-Pe klo 06:55 UTC = klo 08:55 Suomen talviaikaa (EET = UTC+2)
-    # Helsingin pörssi aukeaa klo 09:00 — ilmoitus tulee 5 min ennen!
-    - cron: '55 6 * * 1-5'
-    # 🌆 ILTAKATSAUS — Ma-Pe klo 15:35 UTC = klo 17:35 Suomen talviaikaa (EET = UTC+2)
-    # Helsingin pörssi sulkeutuu klo 17:30 — päivän yhteenveto 5 min jälkeen
-    - cron: '35 15 * * 1-5'
+    # Ajetaan joka 15. minuutti arkisin (Ma-Pe) ympäri vuorokauden:
+    # - Tunnistaa 23/5 US-sessiot (myös yökauppa klo 04:00 Suomen aikaa) ja hälyttää heti 90+ paikoista
+    # - Lähettää iltakatsauksen klo 20:00 Suomen aikaa (20:00–20:14 ikkunassa)
+    - cron: '*/15 * * * 1-5'
   workflow_dispatch: # Mahdollistaa ajon manuaalisesti yhdellä klikkauksella GitHubista
+    inputs:
+      force_evening_digest:
+        description: "Lähetä iltakatsaus heti (riippumatta kellonajasta)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+concurrency:
+  group: market-briefing-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   market-briefing:
@@ -22,24 +33,20 @@ jobs:
         with:
           version: "latest"
 
-      - name: Määritä ajastustyyppi (aamu vai ilta)
-        id: schedule_type
+      - name: Palauta ja tallenna hälytyshistoria (deduplikointi)
+        uses: actions/cache@v4
+        with:
+          path: alert_history.json
+          key: alert-history-${{ github.run_id }}
+          restore-keys: |
+            alert-history-
+
+      - name: Aja automaattinen sijoitusbotti
+        env:
+          NTFY_TOPIC_URL: https://ntfy.sh/hugo-pinta-markets
         run: |
-          HOUR=$(date -u +%H)
-          MINUTE=$(date -u +%M)
-          echo "UTC aika: ${HOUR}:${MINUTE}"
-          if [ "$HOUR" -lt "12" ]; then
-            echo "type=morning" >> $GITHUB_OUTPUT
-            echo "▶ Aamulähetys"
+          if [ "${{ inputs.force_evening_digest }}" = "true" ]; then
+            uv run tracker.py --auto --evening-digest
           else
-            echo "type=evening" >> $GITHUB_OUTPUT
-            echo "▶ Iltakatsaus"
+            uv run tracker.py --auto
           fi
-
-      - name: 🌅 Aamulähetys — Pörssi aukeaa 5min päästä
-        if: steps.schedule_type.outputs.type == 'morning'
-        run: uv run tracker.py --morning --export
-
-      - name: 🌆 Iltakatsaus — Päivän yhteenveto
-        if: steps.schedule_type.outputs.type == 'evening'
-        run: uv run tracker.py --evening --export

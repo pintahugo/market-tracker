@@ -1,14 +1,32 @@
+import json
+import os
+import tempfile
 import unittest
 from datetime import datetime
-from unittest.mock import patch
+from email.header import decode_header
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import tracker
 from tracker import (
+    LOCAL_TZ,
     BuyEvaluation,
     StockMetrics,
+    can_send_buy_alert_today,
     evaluate_buy_opportunity,
+    fetch_watchlist_metrics,
+    filter_watchlist,
     format_evening_message,
     format_morning_message,
+    get_active_watchlist,
+    get_us_session_info,
+    is_evening_digest_window,
+    load_alert_history,
+    record_buy_alert_sent,
+    run_automatic_bot,
+    save_alert_history,
+    send_ntfy_message,
     stock_to_metrics,
 )
 
@@ -38,7 +56,6 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.missing_fields, [])
 
     def test_missing_metric_uses_relative_scoring_without_penalizing_good_stock(self):
-        # puuttuva pe_hist_avg (15 p) -> saatavilla 85 %, pistemäärä 78/85 = 92
         m = StockMetrics(
             ticker="MSFT",
             name="Microsoft",
@@ -57,10 +74,9 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.data_coverage_pct, 85.0)
         self.assertEqual(ev.score, 92)
         self.assertEqual(ev.signal, "OSTA")
-        self.assertIn("Hist. P/E-vertailu", ev.missing_fields)
+        self.assertIn("Hist. P/E", ev.missing_fields)
 
     def test_exact_75_percent_coverage_allows_buy(self):
-        # Puuttuu pe_forward (15 p) + 52v huippu (10 p) = 25 p -> kattavuus 75.0 %
         m = StockMetrics(
             ticker="COV75",
             name="Coverage 75 Oyj",
@@ -81,7 +97,6 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.signal, "OSTA")
 
     def test_low_coverage_blocks_buy_even_at_100_relative_score(self):
-        # Pankkiosake ilman EBITDA:a, FCF:ää ja hist. P/E:tä -> kattavuus 53.0 % < 75 %
         m = StockMetrics(
             ticker="NDA-FI.HE",
             name="Nordea",
@@ -102,7 +117,6 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.signal, "ODOTA")
 
     def test_red_flag_blocks_buy_even_with_high_score(self):
-        # Punainen lippu (Alle SMA200) ja 52v huippu puuttuu -> pistemäärä 80/90 = 89, eikä OSTA
         m = StockMetrics(
             ticker="RED89",
             name="Below SMA Oyj",
@@ -124,7 +138,6 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertNotEqual(ev.signal, "OSTA")
 
     def test_red_flag_with_score_over_90_blocks_buy(self):
-        # Syvä lasku -46 % antaa punaisen lipun; muut täydet -> 90/100, kattavuus 100 % -> silti ODOTA
         m = StockMetrics(
             ticker="DEEP90",
             name="Deep Pullback Oyj",
@@ -172,6 +185,226 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.score, 0)
 
 
+class TestWatchlistAndSessions(unittest.TestCase):
+    def test_filter_watchlist_removes_intel_and_normalizes(self):
+        result = filter_watchlist([" nvda ", "intc", "INTC", "", "neste.he"])
+        self.assertEqual(result, ["NVDA", "NESTE.HE"])
+
+    def test_get_active_watchlist_excludes_intel_and_deduplicates(self):
+        wl = get_active_watchlist()
+        syms = [s["symbol"] for s in wl]
+        self.assertNotIn("INTC", syms)
+        self.assertIn("MSFT", syms)
+        self.assertIn("NESTE.HE", syms)
+        self.assertEqual(len(syms), len(set(syms)))
+
+    def test_us_session_overnight_4am_finnish_time_allows_alerts_with_thin_liquidity(self):
+        # Tiistai 04:00 EET (talviaika UTC+2) = Maanantai 21:00 ET (yökauppa)
+        dt_fi = datetime(2026, 12, 8, 4, 0, tzinfo=LOCAL_TZ)
+        label, is_open, thin = get_us_session_info(dt_fi.astimezone(ZoneInfo("UTC")))
+        self.assertIn("Yökauppa", label)
+        self.assertTrue(is_open)
+        self.assertTrue(thin)
+
+    def test_us_session_main_session_and_maintenance_and_weekend(self):
+        # 20:00 EET = 13:00 ET (pääsessio)
+        main_fi = datetime(2026, 12, 8, 20, 0, tzinfo=LOCAL_TZ)
+        label, is_open, thin = get_us_session_info(main_fi)
+        self.assertIn("Pääsessio", label)
+        self.assertTrue(is_open)
+        self.assertFalse(thin)
+
+        # 03:30 EET = 20:30 ET (huoltotauko)
+        maint_fi = datetime(2026, 12, 8, 3, 30, tzinfo=LOCAL_TZ)
+        label_m, open_m, thin_m = get_us_session_info(maint_fi)
+        self.assertIn("Huoltotauko", label_m)
+        self.assertFalse(open_m)
+        self.assertTrue(thin_m)
+
+        # Lauantai
+        sat_fi = datetime(2026, 12, 5, 14, 0, tzinfo=LOCAL_TZ)
+        label_w, open_w, _ = get_us_session_info(sat_fi)
+        self.assertIn("Viikonloppu", label_w)
+        self.assertFalse(open_w)
+
+    def test_is_evening_digest_window(self):
+        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 0, tzinfo=LOCAL_TZ)))
+        self.assertTrue(is_evening_digest_window(datetime(2026, 12, 8, 20, 14, tzinfo=LOCAL_TZ)))
+        self.assertFalse(is_evening_digest_window(datetime(2026, 12, 8, 20, 15, tzinfo=LOCAL_TZ)))
+        self.assertFalse(is_evening_digest_window(datetime(2026, 12, 8, 19, 59, tzinfo=LOCAL_TZ)))
+
+
+class TestAlertHistoryAndBot(unittest.TestCase):
+    def _strong_stock(self, ticker: str, name: str = "Strong Oyj") -> StockMetrics:
+        return StockMetrics(
+            ticker=ticker,
+            name=name,
+            price=100.0,
+            change_pct=1.5,
+            pe_current=11.0,
+            pe_forward=12.0,
+            pe_hist_avg=16.0,
+            roe_pct=25.0,
+            net_debt_to_ebitda=0.4,
+            fcf_positive=True,
+            pct_below_52w_high=-15.0,
+            above_sma200=True,
+        )
+
+    def test_history_persistence_and_same_day_dedup(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            day1 = datetime(2026, 12, 8, 4, 0, tzinfo=LOCAL_TZ)
+            day2 = datetime(2026, 12, 9, 4, 0, tzinfo=LOCAL_TZ)
+
+            history = load_alert_history(hist_path)
+            self.assertEqual(history, {})
+            self.assertTrue(can_send_buy_alert_today("MSFT", 95, history, day1))
+
+            record_buy_alert_sent("MSFT", 95, history, day1)
+            save_alert_history(history, hist_path)
+
+            reloaded = load_alert_history(hist_path)
+            self.assertFalse(can_send_buy_alert_today("msft", 98, reloaded, day1))
+            self.assertTrue(can_send_buy_alert_today("MSFT", 95, reloaded, day2))
+
+    def test_load_corrupt_history_returns_empty_dict(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "broken.json"
+            hist_path.write_text("{broken json", encoding="utf-8")
+            self.assertEqual(load_alert_history(hist_path), {})
+
+    def test_send_ntfy_message_encodes_finnish_title_and_utf8_body(self):
+        mock_resp = MagicMock()
+        with patch.object(tracker.requests, "post", return_value=mock_resp) as mock_post:
+            send_ntfy_message(
+                topic_url="https://ntfy.sh/test-topic",
+                title="OSTOHÄLYTYS: MSFT (92/100)",
+                body="Sisältö äö",
+                priority="urgent",
+                tags=["rotating_light"],
+                token="secret-tok",
+            )
+            mock_post.assert_called_once()
+            mock_resp.raise_for_status.assert_called_once()
+            kwargs = mock_post.call_args.kwargs
+            self.assertEqual(kwargs["data"], "Sisältö äö".encode("utf-8"))
+            self.assertEqual(kwargs["headers"]["Authorization"], "Bearer secret-tok")
+            self.assertEqual(kwargs["headers"]["Tags"], "rotating_light")
+            decoded_parts = decode_header(kwargs["headers"]["Title"])
+            decoded_title = "".join(
+                part.decode(enc or "ascii") if isinstance(part, bytes) else part
+                for part, enc in decoded_parts
+            )
+            self.assertEqual(decoded_title, "OSTOHÄLYTYS: MSFT (92/100)")
+
+    def test_run_automatic_bot_4am_alert_dedup_and_excludes_intel(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            stocks = [
+                self._strong_stock("INTC", "Intel"),
+                self._strong_stock("MSFT", "Microsoft"),
+            ]
+            four_am = datetime(2026, 12, 8, 4, 0, tzinfo=LOCAL_TZ)
+
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=stocks,
+                    now_local=four_am,
+                    history_path=hist_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                kwargs = mock_send.call_args.kwargs
+                self.assertIn("MSFT", kwargs["title"])
+                self.assertIn("Ohut likviditeetti", kwargs["body"])
+                self.assertIn("data 100 %", kwargs["body"])
+
+                # Toinen ajo samana päivänä ei saa lähettää samaa hälytystä uudelleen
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=stocks,
+                    now_local=datetime(2026, 12, 8, 12, 0, tzinfo=LOCAL_TZ),
+                    history_path=hist_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+
+            saved = json.loads(hist_path.read_text(encoding="utf-8"))
+            self.assertIn("MSFT", saved)
+            self.assertNotIn("INTC", saved)
+
+    def test_run_automatic_bot_2000_sends_evening_digest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            watch_stock = StockMetrics(
+                ticker="NVDA",
+                name="NVIDIA",
+                price=130.0,
+                change_pct=-2.5,
+                pe_forward=18.0,
+                roe_pct=40.0,
+                fcf_positive=True,
+                above_sma200=False,
+            )
+            eight_pm = datetime(2026, 12, 8, 20, 5, tzinfo=LOCAL_TZ)
+
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[watch_stock],
+                    now_local=eight_pm,
+                    history_path=hist_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                kwargs = mock_send.call_args.kwargs
+                self.assertEqual(kwargs["title"], "Iltapörssikatsaus (20:00)")
+                self.assertIn("NVDA:", kwargs["body"])
+                self.assertIn("Pääsessio", kwargs["body"])
+
+    def test_run_automatic_bot_skips_buy_alerts_in_maintenance_window(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            maint_time = datetime(2026, 12, 8, 3, 30, tzinfo=LOCAL_TZ)  # 20:30 ET
+
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[self._strong_stock("MSFT", "Microsoft")],
+                    now_local=maint_time,
+                    history_path=hist_path,
+                )
+                mock_send.assert_not_called()
+
+    def test_fetch_watchlist_metrics_skips_none_price_and_creates_metrics(self):
+        def fake_fetch(sym):
+            if sym == "BROKEN":
+                return {"symbol": sym, "name": sym, "price": None, "change_pct": None}
+            return {
+                "symbol": sym,
+                "name": "Test Corp",
+                "price": 120.5,
+                "change_pct": 1.8,
+                "trailing_pe": 15.0,
+                "forward_pe": 13.0,
+                "roe_pct": 22.0,
+                "net_debt_to_ebitda": 0.5,
+                "fcf_positive": True,
+                "pct_below_52w_high": -12.0,
+                "above_sma200": True,
+            }
+
+        wl = [
+            {"symbol": "BROKEN", "name": "Broken", "exchange": "NASDAQ"},
+            {"symbol": "MSFT", "name": "Microsoft", "exchange": "NASDAQ"},
+        ]
+        with patch.object(tracker, "fetch_stock_data", side_effect=fake_fetch):
+            metrics = fetch_watchlist_metrics(watchlist=wl, extra_tickers=["intc"])
+        self.assertEqual(len(metrics), 1)
+        self.assertEqual(metrics[0].ticker, "MSFT")
+        self.assertEqual(metrics[0].price, 120.5)
+        self.assertTrue(metrics[0].fcf_positive)
+
+
 class TestNtfyMessages(unittest.TestCase):
     def test_morning_message_contains_coverage_and_no_duplicates(self):
         owned_item = {
@@ -205,7 +438,7 @@ class TestNtfyMessages(unittest.TestCase):
             data_coverage_pct=85.0,
             reasons=["Kohtuullinen tuleva P/E 18.9", "Vahva ROE 34.2 %"],
             red_flags=[],
-            missing_fields=["Hist. P/E-vertailu"],
+            missing_fields=["Hist. P/E"],
         )
 
         fixed_tue = datetime(2026, 12, 8, 8, 55)
@@ -253,16 +486,16 @@ class TestNtfyMessages(unittest.TestCase):
         self.assertIn("🗞️ Päivän uutispoiminnot:", body)
         self.assertIn("AI demand remains strong", body)
 
-    def test_send_morning_notification_invokes_send_ntfy(self):
+    def test_send_morning_notification_invokes_send_ntfy_message(self):
         item = {"symbol": "TEST", "name": "Test", "currency": "EUR", "price": 10.0, "change_pct": 0.5}
         static = {"symbol": "TEST", "name": "Test"}
         with patch.object(tracker, "screen_opportunities", return_value=[]), patch.object(
-            tracker, "_send_ntfy"
+            tracker, "send_ntfy_message"
         ) as mock_send:
             tracker.send_morning_notification([(item, static)], topic="test-topic")
             mock_send.assert_called_once()
             kwargs = mock_send.call_args.kwargs
-            self.assertEqual(kwargs["topic"], "test-topic")
+            self.assertEqual(kwargs["topic_url"], "https://ntfy.sh/test-topic")
             self.assertIn("data 0%", kwargs["body"])
 
 
@@ -272,6 +505,44 @@ class TestStockToMetrics(unittest.TestCase):
         self.assertEqual(m.price, 0.0)
         self.assertEqual(m.change_pct, 0.0)
         self.assertIsNone(m.above_sma200)
+
+    def test_resolve_live_price_uses_extended_hours_when_pre_or_post(self):
+        pre_info = {
+            "marketState": "PRE",
+            "currentPrice": 100.0,
+            "regularMarketPreviousClose": 98.0,
+            "preMarketPrice": 105.0,
+            "preMarketChangePercent": 5.0,
+        }
+        price, ref, chg, chg_pct = tracker._resolve_live_price_and_change(pre_info, None)
+        self.assertEqual(price, 105.0)
+        self.assertEqual(ref, 100.0)
+        self.assertAlmostEqual(chg, 5.0)
+        self.assertAlmostEqual(chg_pct, 5.0)
+
+        post_info = {
+            "marketState": "POST",
+            "currentPrice": 200.0,
+            "regularMarketPreviousClose": 195.0,
+            "postMarketPrice": 190.0,
+        }
+        price_p, ref_p, chg_p, chg_pct_p = tracker._resolve_live_price_and_change(post_info, None)
+        self.assertEqual(price_p, 190.0)
+        self.assertEqual(ref_p, 200.0)
+        self.assertAlmostEqual(chg_p, -10.0)
+        self.assertAlmostEqual(chg_pct_p, -5.0)
+
+        reg_info = {
+            "marketState": "REGULAR",
+            "currentPrice": 50.0,
+            "regularMarketPreviousClose": 40.0,
+            "preMarketPrice": 999.0,
+        }
+        price_r, ref_r, chg_r, chg_pct_r = tracker._resolve_live_price_and_change(reg_info, None)
+        self.assertEqual(price_r, 50.0)
+        self.assertEqual(ref_r, 40.0)
+        self.assertAlmostEqual(chg_r, 10.0)
+        self.assertAlmostEqual(chg_pct_r, 25.0)
 
 
 class TestViewsAndScreener(unittest.TestCase):
@@ -302,9 +573,6 @@ class TestViewsAndScreener(unittest.TestCase):
             tracker.print_detail_view("TEST.HE")
 
     def test_export_markdown_report_writes_coverage_and_signal(self):
-        import os
-        import tempfile
-
         item = {
             "symbol": "MSFT",
             "name": "Microsoft",

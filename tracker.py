@@ -5,18 +5,32 @@ Seuraa valittuja osakkeita ja tulostaa reaaliaikaiset kurssit,
 valuaatiokertoimet sekä sijoitussignaalit (aliarvostusanalyysi).
 """
 
+import os
 import sys
+import json
 import math
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional
+from email.header import Header
+from pathlib import Path
+from typing import Iterable, Optional
+from zoneinfo import ZoneInfo
+import requests
 
+# --- ASETUKSET ---
 BUY_SCORE_THRESHOLD = 90
 WATCH_SCORE_THRESHOLD = 70
-MIN_COVERAGE_FOR_BUY = 75.0  # Vähintään 75 % mittareista saatavilla OSTA-signaaliin
+MIN_COVERAGE_FOR_BUY = 75.0
+EXCLUDED_TICKERS = {"INTC"}
+
+LOCAL_TZ = ZoneInfo("Europe/Helsinki")
+US_ET_TZ = ZoneInfo("America/New_York")
+HISTORY_FILE = Path("alert_history.json")
+DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
 
 
+# --- TIETORAKENTEET ---
 @dataclass
 class StockMetrics:
     ticker: str
@@ -29,18 +43,18 @@ class StockMetrics:
     roe_pct: Optional[float] = None
     net_debt_to_ebitda: Optional[float] = None
     fcf_positive: Optional[bool] = None
-    pct_below_52w_high: Optional[float] = None
+    pct_below_52w_high: Optional[float] = None  # Esim. -15.0 = 15 % alle 52v huipun
     above_sma200: Optional[bool] = None
 
 
 @dataclass
 class BuyEvaluation:
-    signal: str
-    score: int
+    signal: str  # "OSTA", "ODOTA", "VÄHENNÄ", "MYY"
+    score: int   # 0-100 (suhteellisesti skaalattu saatavilla oleviin mittareihin)
     data_coverage_pct: float
-    reasons: list[str]
-    red_flags: list[str]
-    missing_fields: list[str]
+    reasons: list[str] = field(default_factory=list)
+    red_flags: list[str] = field(default_factory=list)
+    missing_fields: list[str] = field(default_factory=list)
 
 # Määritellään Hugon seuraamat osakkeet (omistuksessa / aktiivisessa seurannassa)
 DEFAULT_STOCKS = [
@@ -157,36 +171,62 @@ def _safe_float(val) -> Optional[float]:
     return num if math.isfinite(num) else None
 
 
+# --- 1. SEURANTALISTAN SUODATUS (INTEL POIS) ---
+def filter_watchlist(tickers: Iterable[str]) -> list[str]:
+    return [
+        t.strip().upper()
+        for t in tickers
+        if t and t.strip().upper() not in EXCLUDED_TICKERS
+    ]
+
+
+# --- 2. YHDYSVALTAIN 23/5-SESSIOIDEN TUNNISTUS (MYÖS YÖKAUPPA SALLITTU) ---
+def get_us_session_info(now_utc: Optional[datetime] = None) -> tuple[str, bool, bool]:
+    """
+    Palauttaa (session_kuvaus, sallitaanko_ostohalytys, onko_ohut_likviditeetti).
+    Sallii ostohälytyksen kaikissa aktiivisissa kaupankäyntisessioissa
+    (viikonloppua ja päivittäistä huoltotaukoa lukuun ottamatta).
+    """
+    dt_et = (now_utc or datetime.now(ZoneInfo("UTC"))).astimezone(US_ET_TZ)
+    if dt_et.weekday() >= 5:
+        return "Viikonloppu (markkina kiinni)", False, True
+
+    minutes = dt_et.hour * 60 + dt_et.minute
+    if 570 <= minutes <= 960:
+        return "Pääsessio (09:30–16:00 ET)", True, False
+    if (240 <= minutes < 570) or (960 < minutes <= 1200):
+        return "Esi-/Jälkikauppa", True, True
+    if minutes >= 1260 or minutes < 240:
+        return "Yökauppa (23/5, ohut likviditeetti)", True, True
+    return "Huoltotauko (20:00–21:00 ET)", False, True
+
+
+# --- 3. KRIITTINEN 90/100 OSTOANALYYSI (PUUTTUVIEN LUKUJEN SKAALAUKSELLA) ---
 def evaluate_buy_opportunity(m: StockMetrics) -> BuyEvaluation:
-    """
-    Pisteyttää osakkeen ostopotentiaalin 0–100 saatavilla oleviin mittareihin skaalattuna.
-    Laskee datakattavuuden (data_coverage_pct) ja vaatii OSTA-signaaliin
-    vähintään 75 % kattavuuden sekä >= 90 pistettä ilman punaisia lippuja.
-    """
-    earned_points = 0.0
-    max_possible_points = 0.0
+    earned = 0.0
+    available_max = 0.0
     total_possible_max = 100.0
 
     reasons: list[str] = []
     red_flags: list[str] = []
     missing: list[str] = []
 
-    # 1. Tuleva P/E (max 15 p)
+    # 1. Tuleva P/E (paino 15 p)
     w = 15.0
     if m.pe_forward is not None and m.pe_forward > 0:
-        max_possible_points += w
+        available_max += w
         if m.pe_forward <= 14:
-            earned_points += 15.0
+            earned += 15.0
             reasons.append(f"Tuleva P/E {m.pe_forward:.1f}")
         elif m.pe_forward <= 20:
-            earned_points += 8.0
+            earned += 8.0
             reasons.append(f"Kohtuullinen tuleva P/E {m.pe_forward:.1f}")
         else:
             red_flags.append(f"Korkea tuleva P/E {m.pe_forward:.1f}")
     else:
         missing.append("Tuleva P/E")
 
-    # 2. Nykyinen P/E vs. historiallinen keskiarvo (max 15 p)
+    # 2. Nykyinen P/E vs. historiallinen keskiarvo (paino 15 p)
     w = 15.0
     if (
         m.pe_current is not None
@@ -194,94 +234,91 @@ def evaluate_buy_opportunity(m: StockMetrics) -> BuyEvaluation:
         and m.pe_current > 0
         and m.pe_hist_avg > 0
     ):
-        max_possible_points += w
+        available_max += w
         ratio = m.pe_current / m.pe_hist_avg
         if ratio <= 0.80:
-            earned_points += 15.0
-            reasons.append(f"P/E {m.pe_current:.1f} vs. hist. ka {m.pe_hist_avg:.1f}")
+            earned += 15.0
+            reasons.append(f"P/E {m.pe_current:.1f} vs. hist. {m.pe_hist_avg:.1f}")
         elif ratio <= 0.92:
-            earned_points += 8.0
+            earned += 8.0
             reasons.append(f"Alle hist. P/E:n ({m.pe_hist_avg:.1f})")
         elif ratio >= 1.25:
             red_flags.append(f"Kallis vs. historia ({m.pe_current:.1f} vs. {m.pe_hist_avg:.1f})")
     else:
-        missing.append("Hist. P/E-vertailu")
+        missing.append("Hist. P/E")
 
-    # 3. ROE (max 18 p)
+    # 3. Oman pääoman tuotto ROE (paino 18 p)
     w = 18.0
     if m.roe_pct is not None:
-        max_possible_points += w
+        available_max += w
         if m.roe_pct >= 18:
-            earned_points += 18.0
+            earned += 18.0
             reasons.append(f"Vahva ROE {m.roe_pct:.1f} %")
         elif m.roe_pct >= 12:
-            earned_points += 10.0
+            earned += 10.0
             reasons.append(f"Hyvä ROE {m.roe_pct:.1f} %")
         else:
             red_flags.append(f"Heikko ROE {m.roe_pct:.1f} %")
     else:
         missing.append("ROE")
 
-    # 4. Vapaa kassavirta (max 17 p)
+    # 4. Vapaa kassavirta (paino 17 p)
     w = 17.0
     if m.fcf_positive is not None:
-        max_possible_points += w
+        available_max += w
         if m.fcf_positive:
-            earned_points += 17.0
+            earned += 17.0
             reasons.append("Positiivinen FCF")
         else:
             red_flags.append("Negatiivinen FCF")
     else:
         missing.append("Vapaa kassavirta")
 
-    # 5. Velkaantuneisuus Net Debt / EBITDA (max 15 p)
+    # 5. Velkaantuneisuus Net Debt / EBITDA (paino 15 p)
     w = 15.0
     if m.net_debt_to_ebitda is not None:
-        max_possible_points += w
+        available_max += w
         if m.net_debt_to_ebitda <= 1.5:
-            earned_points += 15.0
+            earned += 15.0
             reasons.append(f"Net Debt/EBITDA {m.net_debt_to_ebitda:.1f}x")
         elif m.net_debt_to_ebitda <= 3.0:
-            earned_points += 7.0
+            earned += 7.0
         else:
             red_flags.append(f"Korkea velka ({m.net_debt_to_ebitda:.1f}x)")
     else:
         missing.append("Velka/EBITDA")
 
-    # 6. SMA200-trendi (max 10 p)
+    # 6. SMA200-trendi (paino 10 p)
     w = 10.0
     if m.above_sma200 is not None:
-        max_possible_points += w
+        available_max += w
         if m.above_sma200:
-            earned_points += 10.0
+            earned += 10.0
             reasons.append("Yli SMA200")
         else:
             red_flags.append("Alle SMA200")
     else:
         missing.append("SMA200")
 
-    # 7. Etäisyys 52v huipusta (max 10 p)
+    # 7. Etäisyys 52v huipusta (paino 10 p)
     w = 10.0
     if m.pct_below_52w_high is not None:
-        max_possible_points += w
+        available_max += w
         if -30.0 <= m.pct_below_52w_high <= -8.0 and m.above_sma200 is not False:
-            earned_points += 10.0
+            earned += 10.0
             reasons.append(f"{abs(m.pct_below_52w_high):.1f} % 52v huipusta")
         elif m.pct_below_52w_high < -45.0:
-            red_flags.append(f"Syvä lasku ({m.pct_below_52w_high:.1f} % 52v huipusta)")
+            red_flags.append(f"Syvä lasku ({m.pct_below_52w_high:.1f} %)")
     else:
         missing.append("52v huippu")
 
-    data_coverage_pct = round((max_possible_points / total_possible_max) * 100.0, 1)
-    if max_possible_points > 0:
-        score = int(round((earned_points / max_possible_points) * 100.0))
-    else:
-        score = 0
-
+    coverage_pct = round((available_max / total_possible_max) * 100.0, 1)
+    score = int(round((earned / available_max) * 100.0)) if available_max > 0 else 0
     score = max(0, min(100, score))
+
     severe_debt = m.net_debt_to_ebitda is not None and m.net_debt_to_ebitda > 3.5
     negative_fcf = m.fcf_positive is False
-    enough_data = data_coverage_pct >= MIN_COVERAGE_FOR_BUY
+    enough_data = coverage_pct >= MIN_COVERAGE_FOR_BUY
 
     if (
         score >= BUY_SCORE_THRESHOLD
@@ -301,7 +338,7 @@ def evaluate_buy_opportunity(m: StockMetrics) -> BuyEvaluation:
     return BuyEvaluation(
         signal=signal,
         score=score,
-        data_coverage_pct=data_coverage_pct,
+        data_coverage_pct=coverage_pct,
         reasons=reasons[:3],
         red_flags=red_flags[:2],
         missing_fields=missing[:3],
@@ -371,10 +408,61 @@ def format_target_price(target, current_price, currency="EUR"):
     color = "green" if upside >= 0 else "red"
     return f"{target:.2f} {curr_symbol} ([{color}]{upside:+.1f}%[/{color}])"
 
+def _resolve_live_price_and_change(info: dict, ticker) -> tuple[Optional[float], Optional[float], Optional[float], Optional[float]]:
+    """
+    Palauttaa (price, prev_close, change, change_pct) huomioiden myös
+    laajennetut 23/5-kaupankäyntitunnit (PRE / POST / POSTPOST) kun saatavilla.
+    """
+    market_state = str(info.get("marketState") or "").upper()
+    reg_price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+    prev_close = _safe_float(info.get("regularMarketPreviousClose") or info.get("previousClose"))
+
+    ext_price = None
+    ext_chg = None
+    ext_chg_pct = None
+    if market_state == "PRE":
+        ext_price = _safe_float(info.get("preMarketPrice"))
+        ext_chg = _safe_float(info.get("preMarketChange"))
+        ext_chg_pct = _safe_float(info.get("preMarketChangePercent"))
+    elif market_state in {"POST", "POSTPOST"}:
+        ext_price = _safe_float(info.get("postMarketPrice"))
+        ext_chg = _safe_float(info.get("postMarketChange"))
+        ext_chg_pct = _safe_float(info.get("postMarketChangePercent"))
+
+    if ext_price is not None and ext_price > 0:
+        ref_close = reg_price if (reg_price is not None and reg_price > 0) else prev_close
+        change = ext_chg if ext_chg is not None else ((ext_price - ref_close) if ref_close else None)
+        change_pct = (
+            ext_chg_pct
+            if ext_chg_pct is not None
+            else (((ext_price - ref_close) / ref_close) * 100.0 if (ref_close and ref_close > 0) else None)
+        )
+        return ext_price, ref_close, change, change_pct
+
+    price_num = reg_price
+    prev_num = prev_close
+    if price_num is None:
+        try:
+            hist = ticker.history(period="2d")
+            if not hist.empty:
+                price_num = _safe_float(hist["Close"].iloc[-1])
+                if len(hist) > 1:
+                    prev_num = _safe_float(hist["Close"].iloc[-2])
+        except Exception:
+            pass
+
+    change = None
+    change_pct = None
+    if price_num is not None and prev_num is not None and prev_num > 0:
+        change = price_num - prev_num
+        change_pct = (change / prev_num) * 100.0
+    return price_num, prev_num, change, change_pct
+
+
 def fetch_stock_data(symbol):
     import yfinance as yf
     ticker = yf.Ticker(symbol)
-    
+
     # Haetaan tiedot
     info = {}
     try:
@@ -382,30 +470,8 @@ def fetch_stock_data(symbol):
     except Exception:
         info = {}
 
-    # Hinta ja muutos
-    price = info.get("currentPrice") or info.get("regularMarketPrice")
-    prev_close = info.get("regularMarketPreviousClose") or info.get("previousClose")
     currency = info.get("currency", "EUR")
-
-    # Jos info ei antanut hintaa, haetaan tuoreimmasta historiasta
-    if price is None:
-        try:
-            hist = ticker.history(period="2d")
-            if not hist.empty:
-                price = float(hist["Close"].iloc[-1])
-                if len(hist) > 1:
-                    prev_close = float(hist["Close"].iloc[-2])
-        except Exception:
-            pass
-
-    # Lasketaan päivän muutos
-    change = None
-    change_pct = None
-    price_num = _safe_float(price)
-    prev_num = _safe_float(prev_close)
-    if price_num is not None and prev_num is not None and prev_num > 0:
-        change = price_num - prev_num
-        change_pct = (change / prev_num) * 100
+    price_num, prev_num, change, change_pct = _resolve_live_price_and_change(info, ticker)
 
     # Lasketaan lisämittarit StockMetrics / evaluate_buy_opportunity -arviointia varten
     roe_raw = _safe_float(info.get("returnOnEquity"))
@@ -743,26 +809,222 @@ def _format_ntfy_opportunities(opportunities) -> list[str]:
     return lines
 
 
-def _send_ntfy(title, body, topic="hugo-pinta-markets", tags="chart_with_upwards_trend,bar_chart", priority="high"):
-    """Sisäinen apufunktio ntfy-viestin lähettämiseen."""
-    import urllib.request
-    url = f"https://ntfy.sh/{topic}"
-    req = urllib.request.Request(
-        url,
-        data=body.encode("utf-8"),
-        headers={
-            "Title": title.encode("utf-8"),
-            "Priority": priority,
-            "Tags": tags,
-        },
-        method="POST"
-    )
+# --- 4. HÄLYTYSHISTORIA (ESTÄÄ SAMAN PÄIVÄN TOISTOT) ---
+def load_alert_history(path: Optional[Path] = None) -> dict[str, dict]:
+    target = path if path is not None else HISTORY_FILE
+    if not target.exists():
+        return {}
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            if resp.status == 200:
-                print(f"📲 Ilmoitus lähetetty puhelimeen (ntfy: {topic})!")
-            else:
-                print(f"⚠️  ntfy vastasi tilakoodilla {resp.status}")
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_alert_history(history: dict[str, dict], path: Optional[Path] = None) -> None:
+    target = path if path is not None else HISTORY_FILE
+    target.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def can_send_buy_alert_today(
+    ticker: str,
+    score: int,
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> bool:
+    if score < BUY_SCORE_THRESHOLD:
+        return False
+    symbol = ticker.strip().upper()
+    today_str = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ).strftime("%Y-%m-%d")
+    prev = history.get(symbol)
+    return not prev or prev.get("date") != today_str
+
+
+def record_buy_alert_sent(
+    ticker: str,
+    score: int,
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> None:
+    symbol = ticker.strip().upper()
+    now_dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
+    history[symbol] = {
+        "date": now_dt.strftime("%Y-%m-%d"),
+        "score": int(score),
+        "sent_at": now_dt.isoformat(),
+    }
+
+
+# --- 5. NTFY-LÄHETYS (AUTOMAATTINEN 90+ HÄLYTYS + KLO 20:00 ILTAKATSAUS) ---
+def send_ntfy_message(
+    topic_url: str,
+    title: str,
+    body: str,
+    priority: str = "default",
+    tags: Optional[list[str]] = None,
+    token: Optional[str] = None,
+) -> None:
+    encoded_title = title if title.isascii() else Header(title, "utf-8").encode()
+    headers = {
+        "Title": encoded_title,
+        "Priority": priority,
+    }
+    if tags:
+        headers["Tags"] = ",".join(tags)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    response = requests.post(topic_url, data=body.encode("utf-8"), headers=headers, timeout=10)
+    response.raise_for_status()
+
+
+def is_evening_digest_window(now_local: Optional[datetime] = None) -> bool:
+    """True klo 20:00–20:14 Suomen aikaa."""
+    dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
+    return dt.hour == 20 and dt.minute < 15
+
+
+def run_automatic_bot(
+    topic_url: str,
+    stocks: list[StockMetrics],
+    force_evening_digest: bool = False,
+    token: Optional[str] = None,
+    now_local: Optional[datetime] = None,
+    history_path: Optional[Path] = None,
+) -> None:
+    """
+    Täysin automaattinen ajosilmukka:
+    1) Suodattaa Intelin (INTC) pois.
+    2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
+       aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
+    3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00 Suomen aikaa.
+    """
+    current_local = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
+    session_label, session_open, thin_liquidity = get_us_session_info(current_local)
+    hist_target = history_path if history_path is not None else HISTORY_FILE
+    history = load_alert_history(hist_target)
+
+    evaluated: list[tuple[StockMetrics, BuyEvaluation]] = []
+    for m in stocks:
+        if m.ticker.strip().upper() in EXCLUDED_TICKERS:
+            continue
+        evaluated.append((m, evaluate_buy_opportunity(m)))
+
+    # A. Automaattiset 90+ ostohälytykset (myös yökaupassa, kunhan markkina on auki)
+    alerts_sent = 0
+    if session_open:
+        for m, ev in evaluated:
+            if ev.signal == "OSTA" and can_send_buy_alert_today(m.ticker, ev.score, history, current_local):
+                reasons_txt = " | ".join(ev.reasons) if ev.reasons else "Vahvat perustekijät"
+                liquidity_note = (
+                    "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
+                    if thin_liquidity
+                    else ""
+                )
+                missing_txt = f"\nPuuttuu: {', '.join(ev.missing_fields)}" if ev.missing_fields else ""
+
+                alert_body = (
+                    f"OSTO 90+: {m.name} ({m.ticker}) — {ev.score}/100 p (data {ev.data_coverage_pct:.0f} %)\n"
+                    f"Hinta: {m.price:.2f} ({m.change_pct:+.2f} %) | {session_label}\n"
+                    f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}"
+                )
+                send_ntfy_message(
+                    topic_url=topic_url,
+                    title=f"OSTOHÄLYTYS: {m.ticker} ({ev.score}/100)",
+                    body=alert_body,
+                    priority="urgent",
+                    tags=["rotating_light", "chart_with_upwards_trend"],
+                    token=token,
+                )
+                record_buy_alert_sent(m.ticker, ev.score, history, current_local)
+                alerts_sent += 1
+
+    save_alert_history(history, hist_target)
+
+    # B. Automaattinen iltapörssikatsaus klo 20:00 Suomen aikaa
+    digest_sent = False
+    if force_evening_digest or is_evening_digest_window(current_local):
+        top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
+        lines = [f"Iltakatsaus 20:00 ({session_label}):"]
+        if not top_sorted:
+            lines.append("Ei seurattavia osakkeita.")
+        else:
+            for m, ev in top_sorted[:5]:
+                lines.append(
+                    f"- {m.ticker}: {ev.signal} ({ev.score}/100 p, data {ev.data_coverage_pct:.0f} %) | "
+                    f"{m.price:.2f} ({m.change_pct:+.2f} %)"
+                )
+
+        send_ntfy_message(
+            topic_url=topic_url,
+            title="Iltapörssikatsaus (20:00)",
+            body="\n".join(lines),
+            priority="default",
+            tags=["newspaper"],
+            token=token,
+        )
+        digest_sent = True
+
+    print(
+        f"🤖 Botti ajettu ({current_local.strftime('%d.%m.%Y %H:%M %Z')} | {session_label}) — "
+        f"arvioitu {len(evaluated)} osaketta, ostohälytyksiä {alerts_sent}, iltakatsaus {'lähetetty' if digest_sent else 'ohitettu'}."
+    )
+
+
+def get_active_watchlist(stocks=None, include_opportunities: bool = True) -> list[dict]:
+    """Palauttaa suodatetun ja deduplikoitujen seurantaosakkeiden listan (EXCLUDED_TICKERS pois)."""
+    base_items = list(stocks) if stocks is not None else list(DEFAULT_STOCKS)
+    if include_opportunities:
+        base_items.extend(OPPORTUNITY_STOCKS)
+
+    by_symbol: dict[str, dict] = {}
+    ordered_raw: list[str] = []
+    for entry in base_items:
+        sym = entry["symbol"].strip().upper()
+        if sym not in by_symbol:
+            by_symbol[sym] = entry
+            ordered_raw.append(sym)
+
+    return [by_symbol[sym] for sym in filter_watchlist(ordered_raw)]
+
+
+def fetch_watchlist_metrics(
+    watchlist: Optional[list[dict]] = None,
+    extra_tickers: Optional[Iterable[str]] = None,
+) -> list[StockMetrics]:
+    """Hakee tuoreen osakedatan ja luo StockMetrics-oliot run_automatic_bot()-funktiolle."""
+    items = list(watchlist) if watchlist is not None else get_active_watchlist()
+    if extra_tickers:
+        existing = {item["symbol"].strip().upper() for item in items}
+        for sym in filter_watchlist(extra_tickers):
+            if sym not in existing:
+                items.append({"symbol": sym, "name": sym, "exchange": "Custom"})
+                existing.add(sym)
+
+    metrics_list: list[StockMetrics] = []
+    for stock in items:
+        try:
+            data = fetch_stock_data(stock["symbol"])
+            if data.get("price") is None:
+                continue
+            metrics_list.append(stock_to_metrics(data, stock))
+        except Exception as e:
+            print(f"⚠️  Virhe haettaessa osaketta {stock['symbol']}: {e}")
+    return metrics_list
+
+
+def _send_ntfy(title, body, topic="hugo-pinta-markets", tags="chart_with_upwards_trend,bar_chart", priority="high"):
+    """Sisäinen apufunktio ntfy-viestin lähettämiseen yhtenäisen send_ntfy_message-funktion kautta."""
+    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if isinstance(tags, str) else tags
+    try:
+        send_ntfy_message(
+            topic_url=f"https://ntfy.sh/{topic}",
+            title=title,
+            body=body,
+            priority=priority,
+            tags=tag_list,
+        )
+        print(f"📲 Ilmoitus lähetetty puhelimeen (ntfy: {topic})!")
     except Exception as e:
         print(f"⚠️  Virhe ilmoituksen lähetyksessä: {e}")
 
@@ -776,12 +1038,15 @@ def format_morning_message(stock_items, opportunities=None, now=None) -> tuple[s
     lines = ["💼 Omat osakkeet:"]
     owned_symbols = set()
     for item, static in stock_items:
-        owned_symbols.add(static.get("symbol", item.get("symbol", "")))
+        sym = static.get("symbol", item.get("symbol", "")).strip().upper()
+        if sym in EXCLUDED_TICKERS:
+            continue
+        owned_symbols.add(sym)
         ev = evaluate_buy_opportunity(stock_to_metrics(item, static))
         lines.append(_format_ntfy_stock_line(item, static, ev))
 
     if opportunities is None:
-        opportunities = screen_opportunities(exclude_symbols=owned_symbols)
+        opportunities = screen_opportunities(exclude_symbols=owned_symbols | EXCLUDED_TICKERS)
     lines.extend(_format_ntfy_opportunities(opportunities))
 
     return title_str, "\n".join(lines)
@@ -796,11 +1061,18 @@ def format_evening_message(stock_items, opportunities=None, news_fetcher=fetch_s
     lines = ["💼 Omat osakkeet (Päivän päätös):"]
     owned_symbols = set()
     for item, static in stock_items:
-        owned_symbols.add(static.get("symbol", item.get("symbol", "")))
+        sym = static.get("symbol", item.get("symbol", "")).strip().upper()
+        if sym in EXCLUDED_TICKERS:
+            continue
+        owned_symbols.add(sym)
         ev = evaluate_buy_opportunity(stock_to_metrics(item, static))
         lines.append(_format_ntfy_stock_line(item, static, ev))
 
-    big_movers = [i for i, _ in stock_items if abs(i.get("change_pct") or 0) >= 2.0]
+    big_movers = [
+        i for i, s in stock_items
+        if s.get("symbol", i.get("symbol", "")).strip().upper() not in EXCLUDED_TICKERS
+        and abs(i.get("change_pct") or 0) >= 2.0
+    ]
     if big_movers and news_fetcher is not None:
         news_items = []
         for item in big_movers[:2]:
@@ -814,7 +1086,7 @@ def format_evening_message(stock_items, opportunities=None, news_fetcher=fetch_s
             lines.extend(news_items)
 
     if opportunities is None:
-        opportunities = screen_opportunities(exclude_symbols=owned_symbols)
+        opportunities = screen_opportunities(exclude_symbols=owned_symbols | EXCLUDED_TICKERS)
     lines.extend(_format_ntfy_opportunities(opportunities))
 
     return title_str, "\n".join(lines)
@@ -854,6 +1126,7 @@ def send_ntfy_notification(stock_items, topic="hugo-pinta-markets"):
     """Perus push-ilmoitus (yhteensopivuus vanhaan --notify flagiin)."""
     send_morning_notification(stock_items, topic=topic)
 
+
 def main():
     parser = argparse.ArgumentParser(description="Hugo Pinta Markkinadata & Osakeseuranta")
     parser.add_argument("--detail", "-d", type=str, help="Näytä syväanalyysi tietylle osakesymbolille (esim. NVDA tai NESTE.HE)")
@@ -861,6 +1134,10 @@ def main():
     parser.add_argument("--notify", "-n", action="store_true", help="Lähetä perus push-ilmoitus puhelimeen (ntfy.sh)")
     parser.add_argument("--morning", action="store_true", help="🌅 Lähetä aamulähetys — pörssi aukeaa 5min päästä")
     parser.add_argument("--evening", action="store_true", help="🌆 Lähetä iltakatsaus — päivän yhteenveto, voittajat & häviäjät, uutiset")
+    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen 23/5 sijoitusbotti (90+ ostohälytykset + klo 20:00 iltakatsaus)")
+    parser.add_argument("--evening-digest", action="store_true", help="Pakota klo 20:00 iltapörssikatsauksen lähetys automaattibotilla")
+    parser.add_argument("--topic-url", type=str, default=os.environ.get("NTFY_TOPIC_URL", DEFAULT_NTFY_TOPIC_URL), help="ntfy.sh topic-URL")
+    parser.add_argument("--token", type=str, default=os.environ.get("NTFY_TOKEN"), help="Valinnainen ntfy Bearer-token")
     parser.add_argument("--add", "-a", type=str, help="Lisää uusi symboli tilapäisesti mukaan seurantaan")
     parser.add_argument("--signals", "-s", action="store_true", help="Näytä yksityiskohtainen sijoitussignaalianalyysi (aliarvostus & ostohetki)")
     args = parser.parse_args()
@@ -878,9 +1155,19 @@ def main():
         print_detail_view(args.detail)
         return
 
-    stocks_to_track = list(DEFAULT_STOCKS)
-    if args.add:
-        stocks_to_track.append({"symbol": args.add, "name": args.add, "exchange": "Custom"})
+    if args.auto or args.evening_digest:
+        stocks = fetch_watchlist_metrics(extra_tickers=[args.add] if args.add else None)
+        run_automatic_bot(
+            topic_url=args.topic_url,
+            stocks=stocks,
+            force_evening_digest=args.evening_digest,
+            token=args.token,
+        )
+        return
+
+    stocks_to_track = get_active_watchlist(include_opportunities=False)
+    if args.add and args.add.strip().upper() not in EXCLUDED_TICKERS:
+        stocks_to_track.append({"symbol": args.add.strip().upper(), "name": args.add, "exchange": "Custom"})
 
     print("Haetaan tuoreimmat kurssit ja kertoimet markkinoilta...")
     results = []
