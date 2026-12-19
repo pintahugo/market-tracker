@@ -24,6 +24,24 @@ from zoneinfo import ZoneInfo
 import requests
 
 from universe import ALL_INDICES, ASIA_INDICES, INDEX_ALIASES, INDEX_CATALOG, get_full_universe
+from market_tracker.market_context import (
+    MarketContext,
+    MarketContextProvider,
+    format_market_environment_markdown,
+    format_news_and_checklist_markdown,
+)
+from market_tracker.paper_trading import (
+    PAPER_TRADES_FILE,
+    PAPER_TRADING_REPORT_FILENAME,
+    append_exit_warning_to_report,
+    evaluate_exit_warning,
+    exit_warning_history_key,
+    load_paper_trades,
+    record_paper_trade,
+    save_paper_trades,
+    update_paper_trades,
+    write_paper_trading_summary,
+)
 
 # --- ASETUKSET ---
 BUY_SCORE_THRESHOLD = 90
@@ -77,6 +95,8 @@ class StockMetrics:
     fifty_two_high: Optional[float] = None
     fifty_two_low: Optional[float] = None
     sma200: Optional[float] = None
+    industry: Optional[str] = None
+    next_earnings_date: Optional[str] = None
 
 
 @dataclass
@@ -533,6 +553,8 @@ def stock_to_metrics(item: dict, static: Optional[dict] = None) -> StockMetrics:
         fifty_two_high=_safe_float(item.get("fifty_two_high")),
         fifty_two_low=_safe_float(item.get("fifty_two_low")),
         sma200=_safe_float(item.get("sma200")),
+        industry=item.get("industry"),
+        next_earnings_date=item.get("next_earnings_date"),
     )
 
 
@@ -626,6 +648,30 @@ def _resolve_live_price_and_change(info: dict, ticker) -> tuple[Optional[float],
         change = price_num - prev_num
         change_pct = (change / prev_num) * 100.0
     return price_num, prev_num, change, change_pct
+
+
+def _extract_next_earnings_date(info: dict, ticker=None) -> Optional[str]:
+    """Poimii seuraavan tulosjulkistuspäivän ISO-muodossa (YYYY-MM-DD), jos saatavilla."""
+    for key in ("earningsTimestampStart", "earningsTimestamp"):
+        ts = _safe_float(info.get(key))
+        if ts is not None and ts > 0:
+            try:
+                return datetime.fromtimestamp(ts, tz=LOCAL_TZ).strftime("%Y-%m-%d")
+            except (OSError, OverflowError, ValueError):
+                pass
+    if ticker is not None:
+        try:
+            cal = ticker.calendar
+            if isinstance(cal, dict):
+                ed = cal.get("Earnings Date")
+                if isinstance(ed, (list, tuple)) and ed:
+                    first = ed[0]
+                    if hasattr(first, "strftime"):
+                        return first.strftime("%Y-%m-%d")
+                    return str(first)[:10]
+        except Exception:
+            pass
+    return None
 
 
 def _compute_fundamentals_from_info(info: dict, ticker, fetch_statements: bool = True) -> dict:
@@ -734,6 +780,8 @@ def _compute_fundamentals_from_info(info: dict, ticker, fetch_statements: bool =
         "target_price": _safe_float(info.get("targetMeanPrice")),
         "recommendation": info.get("recommendationKey"),
         "sector": info.get("sector"),
+        "industry": info.get("industry"),
+        "next_earnings_date": _extract_next_earnings_date(info, ticker if fetch_statements else None),
     }
 
 
@@ -794,6 +842,8 @@ def fetch_stock_data(symbol):
         "target_price": fund["target_price"],
         "recommendation": fund["recommendation"],
         "sector": fund["sector"],
+        "industry": fund["industry"],
+        "next_earnings_date": fund["next_earnings_date"],
     }
 
 def print_rich_table(stock_items):
@@ -1155,6 +1205,32 @@ def record_evening_digest_sent(
     }
 
 
+def can_send_exit_warning_today(
+    ticker: str,
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+) -> bool:
+    return not _has_sent_today(exit_warning_history_key(ticker), history, now_local)
+
+
+def record_exit_warning_sent(
+    ticker: str,
+    reasons: list[str],
+    history: dict[str, dict],
+    now_local: Optional[datetime] = None,
+    report_url: Optional[str] = None,
+) -> None:
+    today_str, now_dt = _local_today_and_now(now_local)
+    entry: dict = {
+        "date": today_str,
+        "reasons": list(reasons[:3]),
+        "sent_at": now_dt.isoformat(),
+    }
+    if report_url:
+        entry["report_url"] = report_url
+    history[exit_warning_history_key(ticker)] = entry
+
+
 # --- 4B. 90+ OSTORAPORTIT (MARKDOWN + GIT-JULKAISU) ---
 def sanitize_report_ticker(ticker: str) -> str:
     """Normalisoi osaketickerin turvalliseksi tiedostonimeen."""
@@ -1217,6 +1293,7 @@ def generate_buy_report_markdown(
     session_label: str,
     thin_liquidity: bool,
     now_local: Optional[datetime] = None,
+    market_context: Optional[MarketContext] = None,
 ) -> str:
     """Rakentaa selkeän ja mobiiliystävällisen Markdown-ostoraportin 90+ signaalille."""
     _, now_dt = _local_today_and_now(now_local)
@@ -1239,6 +1316,9 @@ def generate_buy_report_markdown(
         f"**Signaali:** 🟢 {ev.signal} | **Kokonaispisteet:** **{ev.score}/100** | **Datakattavuus:** **{cov_txt}**  ",
         f"**Hinta:** {price_txt} ({chg_txt}) | **Sessio:** {session_label}",
         "",
+    ]
+    lines.extend(format_market_environment_markdown(market_context))
+    lines.extend([
         "## Yhteenveto",
         "",
         "| Mittari | Arvo |",
@@ -1254,7 +1334,7 @@ def generate_buy_report_markdown(
         "",
         "## Miksi osake ylitti 90/100-rajan?",
         "",
-    ]
+    ])
 
     if ev.reasons:
         for reason in ev.reasons:
@@ -1321,6 +1401,9 @@ def generate_buy_report_markdown(
         "4. **Käytä rajahintatoimeksiantoa (limit order):** Aseta toimeksiantoon selkeä enimmäishinta, erityisesti pääsession ulkopuolella tai ulkomaisissa pörsseissä.",
         "5. **Seuraa sijoitusteesiä:** Aseta etukäteen ehdot, joiden perusteella lisäät tai vähennät (esim. käänne kassavirrassa, velkaantumisessa tai SMA200-trendissä).",
         "",
+    ])
+    lines.extend(format_news_and_checklist_markdown(m.ticker, m.name, m.next_earnings_date, now_dt.date()))
+    lines.extend([
         "---",
         "*Tämä raportti on luotu automaattisesti kvantitatiivisen seulan perusteella eikä se ole sijoitusneuvonta. Tee aina oma arviointi ennen sijoituspäätöstä.*",
         "",
@@ -1335,11 +1418,19 @@ def write_buy_report(
     thin_liquidity: bool,
     reports_dir: Path = REPORTS_DIR,
     now_local: Optional[datetime] = None,
+    market_context: Optional[MarketContext] = None,
 ) -> Path:
     """Kirjoittaa 90+ ostoraportin reports/-kansioon ja palauttaa tiedostopolun."""
     reports_dir.mkdir(parents=True, exist_ok=True)
     target = reports_dir / build_report_filename(m.ticker, now_local)
-    content = generate_buy_report_markdown(m, ev, session_label, thin_liquidity, now_local)
+    content = generate_buy_report_markdown(
+        m,
+        ev,
+        session_label,
+        thin_liquidity,
+        now_local,
+        market_context=market_context,
+    )
     target.write_text(content, encoding="utf-8")
     return target
 
@@ -1390,10 +1481,21 @@ def publish_reports_to_git(
     if diff_res.returncode == 0:
         return True
 
-    tickers_label = ", ".join(Path(rp).stem for rp in rel_paths[:3])
-    if len(rel_paths) > 3:
-        tickers_label += f" (+{len(rel_paths) - 3})"
-    commit_res = _run_git(["commit", "-m", f"chore(reports): lisää ostoraportti {tickers_label}"])
+    has_paper_data = any(Path(rp).name == "paper_trades.json" for rp in rel_paths)
+    report_only_names = [Path(rp).stem for rp in rel_paths if Path(rp).name != "paper_trades.json"]
+    if has_paper_data and report_only_names:
+        label = ", ".join(report_only_names[:3])
+        if len(report_only_names) > 3:
+            label += f" (+{len(report_only_names) - 3})"
+        commit_msg = f"chore(reports): päivitä raportit ja paper trading ({label})"
+    elif has_paper_data:
+        commit_msg = "chore(paper-trading): päivitä paper_trades.json"
+    else:
+        tickers_label = ", ".join(report_only_names[:3])
+        if len(report_only_names) > 3:
+            tickers_label += f" (+{len(report_only_names) - 3})"
+        commit_msg = f"chore(reports): lisää ostoraportti {tickers_label}"
+    commit_res = _run_git(["commit", "-m", commit_msg])
     if commit_res.returncode != 0:
         print(f"⚠️  Raporttien git commit epäonnistui: {commit_res.stderr.strip() or commit_res.stdout.strip()}")
         return False
@@ -1453,6 +1555,9 @@ def run_automatic_bot(
     publish_reports_fn: Optional[Callable[[list[Path]], bool]] = None,
     report_repo: Optional[str] = None,
     report_branch: Optional[str] = None,
+    paper_trades_path: Optional[Path] = None,
+    market_context_fn: Optional[Callable[[StockMetrics], Optional[MarketContext]]] = None,
+    spy_price_fn: Optional[Callable[[], Optional[float]]] = None,
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
@@ -1462,8 +1567,10 @@ def run_automatic_bot(
        Jos confirm_stock_fn on annettu, vahvistaa ehdokkaan live-datalla ennen lähetystä.
        Jos reports_dir on annettu, kirjoittaa Markdown-raportin ja (publish_reports_fn:n avulla)
        julkaisee sen repoon ennen ntfy-ilmoituksen lähetystä Click-linkkeineen.
-    3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
-       (enintään kerran päivässä, paitsi force_evening_digest=True).
+       Jos paper_trades_path on annettu, kirjaa uudet 90+ hälytykset data/paper_trades.jsoniin.
+    3) Tarkistaa paper_trades.jsonin aktiiviset (active) osakkeet exit-/luopumisvaroituksille.
+    4) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
+       (enintään kerran päivässä, paitsi force_evening_digest=True) ja päivittää paper trading -tuotot.
     """
     current_local = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
     session_label, session_open, thin_liquidity = get_us_session_info(current_local)
@@ -1475,6 +1582,25 @@ def run_automatic_bot(
         if m.ticker.strip().upper() in EXCLUDED_TICKERS:
             continue
         evaluated.append((m, evaluate_buy_opportunity(m)))
+
+    paper_store: Optional[dict] = None
+    if paper_trades_path is not None:
+        paper_store = load_paper_trades(paper_trades_path)
+
+    cached_spy_price: Optional[float] = None
+    spy_fetched = False
+
+    def _get_spy_price() -> Optional[float]:
+        nonlocal cached_spy_price, spy_fetched
+        if spy_fetched:
+            return cached_spy_price
+        spy_fetched = True
+        if spy_price_fn is not None:
+            try:
+                cached_spy_price = _safe_float(spy_price_fn())
+            except Exception:
+                cached_spy_price = None
+        return cached_spy_price
 
     # A. Automaattiset 90+ ostohälytykset (osakekohtainen sessiotarkistus: US 23/5 + Aasia)
     pending_alerts: list[tuple[StockMetrics, BuyEvaluation, str, bool]] = []
@@ -1510,21 +1636,62 @@ def run_automatic_bot(
 
     written_reports: dict[str, Path] = {}
     published = False
-    if reports_dir is not None and pending_alerts:
-        written_paths: list[Path] = []
-        for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
-            rpath = write_buy_report(
-                alert_m,
-                alert_ev,
-                stock_session_label,
-                stock_thin,
-                reports_dir=reports_dir,
-                now_local=current_local,
-            )
-            written_reports[alert_m.ticker.strip().upper()] = rpath
-            written_paths.append(rpath)
-        if publish_reports_fn is not None:
-            published = bool(publish_reports_fn(written_paths))
+    if pending_alerts:
+        files_to_publish: list[Path] = []
+        contexts_by_ticker: dict[str, Optional[MarketContext]] = {}
+        if reports_dir is not None:
+            for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
+                ctx: Optional[MarketContext] = None
+                if market_context_fn is not None:
+                    try:
+                        ctx = market_context_fn(alert_m)
+                    except Exception:
+                        ctx = None
+                contexts_by_ticker[alert_m.ticker.strip().upper()] = ctx
+                rpath = write_buy_report(
+                    alert_m,
+                    alert_ev,
+                    stock_session_label,
+                    stock_thin,
+                    reports_dir=reports_dir,
+                    now_local=current_local,
+                    market_context=ctx,
+                )
+                written_reports[alert_m.ticker.strip().upper()] = rpath
+                files_to_publish.append(rpath)
+
+        if paper_store is not None and paper_trades_path is not None:
+            for alert_m, alert_ev, _, _ in pending_alerts:
+                sym_u = alert_m.ticker.strip().upper()
+                rpath = written_reports.get(sym_u)
+                rname = rpath.name if rpath is not None else None
+                rurl = build_report_url(rname, repo=report_repo, branch=report_branch) if rname else None
+                ctx_s = contexts_by_ticker.get(sym_u)
+                spy_entry = (
+                    ctx_s.spy.price
+                    if (ctx_s is not None and ctx_s.spy is not None and ctx_s.spy.price is not None)
+                    else _get_spy_price()
+                )
+                record_paper_trade(
+                    paper_store,
+                    ticker=sym_u,
+                    name=alert_m.name,
+                    score=alert_ev.score,
+                    entry_price=alert_m.price,
+                    spy_entry_price=spy_entry,
+                    report_filename=rname,
+                    report_url=rurl,
+                    currency=alert_m.currency,
+                    now_local=current_local,
+                )
+            save_paper_trades(paper_store, paper_trades_path)
+            files_to_publish.append(paper_trades_path)
+            if reports_dir is not None:
+                summary_path = write_paper_trading_summary(paper_store, reports_dir, current_local)
+                files_to_publish.append(summary_path)
+
+        if files_to_publish and publish_reports_fn is not None:
+            published = bool(publish_reports_fn(files_to_publish))
 
     alerts_sent = 0
     for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
@@ -1572,13 +1739,137 @@ def run_automatic_bot(
     if alerts_sent:
         save_alert_history(history, hist_target)
 
-    # B. Automaattinen iltapörssikatsaus klo 20:00–20:59 Suomen aikaa (max 1x/päivä)
+    # A2. Exit- / luopumisvaroitukset vain aktiivisille (active) paper trading -osakkeille
+    exit_warnings_sent = 0
+    if paper_store is not None and paper_trades_path is not None:
+        eval_by_sym = {m.ticker.strip().upper(): (m, ev) for m, ev in evaluated}
+        pending_exits: list[tuple[dict, StockMetrics, BuyEvaluation, list[str]]] = []
+        for trade in paper_store.get("trades", []):
+            if trade.get("status") != "active":
+                continue
+            sym_u = str(trade.get("ticker", "")).strip().upper()
+            if not sym_u or not can_send_exit_warning_today(sym_u, history, current_local):
+                continue
+            pair = eval_by_sym.get(sym_u)
+            if pair is None:
+                continue
+            cand_m, cand_ev = pair
+            reasons = evaluate_exit_warning(trade, cand_m, cand_ev)
+            if not reasons:
+                continue
+            if confirm_stock_fn is not None:
+                confirmed_m = confirm_stock_fn(sym_u)
+                if confirmed_m is not None:
+                    confirmed_ev = evaluate_buy_opportunity(confirmed_m)
+                    reasons = evaluate_exit_warning(trade, confirmed_m, confirmed_ev)
+                    if not reasons:
+                        continue
+                    cand_m, cand_ev = confirmed_m, confirmed_ev
+            pending_exits.append((trade, cand_m, cand_ev, reasons))
+
+        if pending_exits:
+            exit_files: list[Path] = []
+            exit_report_paths: dict[str, Path] = {}
+            today_str, _ = _local_today_and_now(current_local)
+            for trade, cand_m, cand_ev, reasons in pending_exits:
+                sym_u = cand_m.ticker.strip().upper()
+                entry_p = _safe_float(trade.get("entry_price"))
+                ret_pct = (
+                    round(((cand_m.price - entry_p) / entry_p) * 100.0, 2)
+                    if (entry_p is not None and entry_p > 0 and cand_m.price > 0)
+                    else None
+                )
+                trade["current_price"] = round(float(cand_m.price), 4)
+                trade["return_pct"] = ret_pct
+                trade["last_updated_date"] = today_str
+                trade.setdefault("warnings", []).append({
+                    "date": today_str,
+                    "score": int(cand_ev.score),
+                    "price": round(float(cand_m.price), 4),
+                    "return_pct": ret_pct,
+                    "reasons": list(reasons),
+                })
+
+                if reports_dir is not None:
+                    rname = trade.get("report_filename") or build_report_filename(sym_u, current_local)
+                    rpath = reports_dir / rname
+                    append_exit_warning_to_report(
+                        rpath,
+                        ticker=sym_u,
+                        name=cand_m.name,
+                        price=cand_m.price,
+                        currency=cand_m.currency or trade.get("currency") or "USD",
+                        return_pct=ret_pct,
+                        score=cand_ev.score,
+                        reasons=reasons,
+                        now_local=current_local,
+                    )
+                    trade["report_filename"] = rname
+                    exit_report_paths[sym_u] = rpath
+                    exit_files.append(rpath)
+
+            save_paper_trades(paper_store, paper_trades_path)
+            exit_files.append(paper_trades_path)
+            if reports_dir is not None:
+                exit_files.append(write_paper_trading_summary(paper_store, reports_dir, current_local))
+
+            exit_published = bool(publish_reports_fn(exit_files)) if publish_reports_fn is not None else False
+            for trade, cand_m, cand_ev, reasons in pending_exits:
+                sym_u = cand_m.ticker.strip().upper()
+                rpath = exit_report_paths.get(sym_u)
+                ret_pct = trade.get("return_pct")
+                ret_txt = f"{ret_pct:+.2f} %" if ret_pct is not None else "N/A"
+                report_url = None
+                report_line = ""
+                if rpath is not None:
+                    if exit_published:
+                        report_url = build_report_url(rpath.name, repo=report_repo, branch=report_branch)
+                        report_line = f"\n📄 Päivitetty raportti: {report_url}"
+                    else:
+                        report_line = f"\n📄 Paikallinen raportti: reports/{rpath.name}"
+
+                warn_body = (
+                    f"Luopumistarkistus: {cand_m.name} ({sym_u})\n"
+                    f"Hinta: {cand_m.price:.2f} (tuotto hälytyksestä: {ret_txt}) | Pisteet: {cand_ev.score}/100\n"
+                    f"Syyt:\n- " + "\n- ".join(reasons) + report_line
+                )
+                send_ntfy_message(
+                    topic_url=topic_url,
+                    title=f"VAROITUS / LUOPUMISTARKISTUS: {sym_u}",
+                    body=warn_body,
+                    priority="high",
+                    tags=["warning", "chart_with_downwards_trend"],
+                    token=token,
+                    click_url=report_url,
+                )
+                record_exit_warning_sent(sym_u, reasons, history, current_local, report_url=report_url)
+                exit_warnings_sent += 1
+            save_alert_history(history, hist_target)
+
+    # B. Automaattinen iltapörssikatsaus klo 20:00–20:59 Suomen aikaa (max 1x/päivä) + päivittäinen paper trading -päivitys
     digest_sent = False
     should_send_digest = force_evening_digest or (
         is_evening_digest_window(current_local)
         and can_send_evening_digest_today(history, current_local)
     )
     if should_send_digest:
+        paper_summary_url: Optional[str] = None
+        if paper_store is not None and paper_trades_path is not None and paper_store.get("trades"):
+            price_map = {m.ticker.strip().upper(): m.price for m, _ in evaluated if m.price and m.price > 0}
+            update_paper_trades(paper_store, price_map, _get_spy_price(), current_local)
+            save_paper_trades(paper_store, paper_trades_path)
+            digest_files: list[Path] = [paper_trades_path]
+            if reports_dir is not None:
+                summary_path = write_paper_trading_summary(paper_store, reports_dir, current_local)
+                digest_files.append(summary_path)
+            digest_published = bool(publish_reports_fn(digest_files)) if publish_reports_fn is not None else False
+            if digest_published and reports_dir is not None:
+                paper_summary_url = build_report_url(
+                    PAPER_TRADING_REPORT_FILENAME,
+                    repo=report_repo,
+                    branch=report_branch,
+                )
+
         top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
         lines = [f"Iltakatsaus 20:00 ({session_label}, {len(evaluated)} osaketta):"]
         if not top_sorted:
@@ -1589,6 +1880,8 @@ def run_automatic_bot(
                     f"- {m.ticker}: {ev.signal} ({ev.score}/100 p, data {ev.data_coverage_pct:.0f} %) | "
                     f"{m.price:.2f} ({m.change_pct:+.2f} %)"
                 )
+        if paper_summary_url:
+            lines.append(f"📈 Paper trading: {paper_summary_url}")
 
         send_ntfy_message(
             topic_url=topic_url,
@@ -1597,6 +1890,7 @@ def run_automatic_bot(
             priority="default",
             tags=["newspaper"],
             token=token,
+            click_url=paper_summary_url,
         )
         record_evening_digest_sent(history, current_local)
         digest_sent = True
@@ -1605,7 +1899,8 @@ def run_automatic_bot(
 
     print(
         f"🤖 Botti ajettu ({current_local.strftime('%d.%m.%Y %H:%M %Z')} | {session_label}) — "
-        f"arvioitu {len(evaluated)} osaketta, ostohälytyksiä {alerts_sent}, iltakatsaus {'lähetetty' if digest_sent else 'ohitettu'}."
+        f"arvioitu {len(evaluated)} osaketta, ostohälytyksiä {alerts_sent}, "
+        f"luopumisvaroituksia {exit_warnings_sent}, iltakatsaus {'lähetetty' if digest_sent else 'ohitettu'}."
     )
 
 
@@ -1894,6 +2189,8 @@ def build_metrics_from_cache_and_price(
         fifty_two_high=high52,
         fifty_two_low=_safe_float(entry.get("fifty_two_low")),
         sma200=sma200,
+        industry=entry.get("industry"),
+        next_earnings_date=entry.get("next_earnings_date"),
     )
 
 
@@ -2228,6 +2525,7 @@ def main():
                 print(f"⚠️  Live-varmennus epäonnistui ({symbol}): {e}")
                 return None
 
+        ctx_provider = MarketContextProvider()
         run_automatic_bot(
             topic_url=args.topic_url,
             stocks=stocks,
@@ -2236,6 +2534,11 @@ def main():
             confirm_stock_fn=_confirm_live,
             reports_dir=REPORTS_DIR,
             publish_reports_fn=(None if args.no_publish_reports else publish_reports_to_git),
+            paper_trades_path=PAPER_TRADES_FILE,
+            market_context_fn=lambda sm: ctx_provider.get_context_for_stock(
+                sm.ticker, sector=sm.sector, industry=sm.industry
+            ),
+            spy_price_fn=ctx_provider.get_spy_price,
         )
         return
 

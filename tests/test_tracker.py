@@ -3,7 +3,7 @@ import os
 import subprocess
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -13,6 +13,26 @@ import pandas as pd
 
 import tracker
 import universe
+from market_tracker.market_context import (
+    MarketContext,
+    MarketContextProvider,
+    build_news_links,
+    compute_index_trend_from_closes,
+    describe_earnings_proximity,
+    format_market_environment_markdown,
+    resolve_sector_etf,
+)
+from market_tracker.paper_trading import (
+    append_exit_warning_to_report,
+    compute_paper_trading_stats,
+    evaluate_exit_warning,
+    exit_warning_history_key,
+    generate_paper_trading_summary_markdown,
+    load_paper_trades,
+    record_paper_trade,
+    save_paper_trades,
+    update_paper_trades,
+)
 from tracker import (
     EVENING_DIGEST_HISTORY_KEY,
     LOCAL_TZ,
@@ -1437,6 +1457,439 @@ class TestBuyReports(unittest.TestCase):
                 text=True,
             ).stdout.strip()
             self.assertEqual(count_before, count_after)
+
+
+class TestMarketContextAndChecklist(unittest.TestCase):
+    def test_resolve_sector_etf_maps_semis_to_soxx_and_all_sectors(self):
+        self.assertEqual(resolve_sector_etf("NVDA", "Technology", "Semiconductors"), ("SOXX", "Puolijohteet (SOXX)"))
+        self.assertEqual(resolve_sector_etf("2330.TW", "Technology"), ("SOXX", "Puolijohteet (SOXX)"))
+        self.assertEqual(resolve_sector_etf("ACME", "Technology", "Semiconductor Equipment"), ("SOXX", "Puolijohteet (SOXX)"))
+
+        expected_map = {
+            "Technology": "XLK",
+            "Healthcare": "XLV",
+            "Financial Services": "XLF",
+            "Consumer Cyclical": "XLY",
+            "Industrials": "XLI",
+            "Energy": "XLE",
+            "Communication Services": "XLC",
+            "Consumer Defensive": "XLP",
+            "Utilities": "XLU",
+            "Real Estate": "XLRE",
+        }
+        for sector, etf in expected_map.items():
+            sym, lbl = resolve_sector_etf("TEST", sector)
+            self.assertEqual(sym, etf)
+            self.assertIn(etf, lbl)
+
+        self.assertEqual(resolve_sector_etf("MYST", "Unknown Sector"), (None, "ei saatavilla"))
+
+    def test_compute_index_trend_and_missing_data_renders_ei_saatavilla(self):
+        closes = [100.0 + i * 0.5 for i in range(210)]
+        trend = compute_index_trend_from_closes("SPY", closes)
+        self.assertIsNotNone(trend.price)
+        self.assertTrue(trend.above_sma50)
+        self.assertTrue(trend.above_sma200)
+        self.assertGreater(trend.return_1m_pct, 0.0)
+
+        short_trend = compute_index_trend_from_closes("QQQ", [100.0, 102.0])
+        self.assertIsNone(short_trend.sma50)
+        self.assertIsNone(short_trend.sma200)
+        self.assertIsNone(short_trend.return_1m_pct)
+
+        md_none = "\n".join(format_market_environment_markdown(None))
+        self.assertIn("## Markkinaympäristö", md_none)
+        self.assertIn("ei saatavilla", md_none)
+
+        ctx_partial = MarketContext(
+            spy=trend,
+            qqq=None,
+            vix=None,
+            sector_etf_symbol="XLK",
+            sector_etf_label="Teknologia (XLK)",
+            sector_etf=short_trend,
+        )
+        md_partial = "\n".join(format_market_environment_markdown(ctx_partial))
+        self.assertIn("yli SMA50", md_partial)
+        self.assertIn("Nasdaq 100 (QQQ) | ei saatavilla", md_partial)
+        self.assertIn("VIX (volatiliteetti) | ei saatavilla", md_partial)
+        self.assertIn("1 kk: ei saatavilla", md_partial)
+
+    def test_market_context_provider_handles_download_errors_gracefully(self):
+        def broken_dl(symbol, period):
+            raise RuntimeError("network down")
+
+        provider = MarketContextProvider(downloader=broken_dl)
+        ctx = provider.get_context_for_stock("MSFT", sector="Technology")
+        self.assertIsNone(ctx.spy)
+        self.assertIsNone(ctx.qqq)
+        self.assertIsNone(ctx.vix)
+        self.assertIsNone(ctx.sector_etf)
+        self.assertIsNone(provider.get_spy_price())
+
+    def test_describe_earnings_proximity_within_5_days_and_beyond_and_missing(self):
+        today = date(2026, 12, 19)
+        soon, txt_soon = describe_earnings_proximity("2026-12-22", today)
+        self.assertTrue(soon)
+        self.assertIn("KYLLÄ", txt_soon)
+        self.assertIn("3 pv päästä", txt_soon)
+
+        later, txt_later = describe_earnings_proximity("2027-01-20", today)
+        self.assertFalse(later)
+        self.assertIn("20.01.2027", txt_later)
+
+        miss, txt_miss = describe_earnings_proximity(None, today)
+        self.assertIsNone(miss)
+        self.assertIn("ei saatavilla", txt_miss)
+
+    def test_buy_report_includes_market_environment_news_links_and_3_point_checklist(self):
+        m = StockMetrics(
+            ticker="NVDA",
+            name="NVIDIA Corporation",
+            price=135.0,
+            change_pct=1.2,
+            pe_current=18.0,
+            pe_forward=13.0,
+            pe_hist_avg=24.0,
+            roic_pct=35.0,
+            ev_to_gross_profit=6.5,
+            net_debt_to_ebitda=-0.2,
+            fcf_positive=True,
+            pct_below_52w_high=-14.0,
+            above_sma200=True,
+            currency="USD",
+            sector="Technology",
+            industry="Semiconductors",
+            next_earnings_date="2026-12-21",
+        )
+        ev = evaluate_buy_opportunity(m)
+        spy = compute_index_trend_from_closes("SPY", [500.0 + i * 0.4 for i in range(210)])
+        soxx = compute_index_trend_from_closes("SOXX", [200.0 + i * 0.3 for i in range(210)])
+        ctx = MarketContext(
+            spy=spy,
+            qqq=None,
+            vix=17.4,
+            sector_etf_symbol="SOXX",
+            sector_etf_label="Puolijohteet (SOXX)",
+            sector_etf=soxx,
+        )
+        dt = datetime(2026, 12, 19, 13, 0, tzinfo=LOCAL_TZ)
+        md = tracker.generate_buy_report_markdown(
+            m,
+            ev,
+            session_label="Pääsessio",
+            thin_liquidity=False,
+            now_local=dt,
+            market_context=ctx,
+        )
+        self.assertIn("## Markkinaympäristö", md)
+        self.assertLess(md.index("## Markkinaympäristö"), md.index("## Yhteenveto"))
+        self.assertIn("Puolijohteet (SOXX)", md)
+        self.assertIn("17.4", md)
+        self.assertIn("normaali", md)
+        self.assertIn("Nasdaq 100 (QQQ) | ei saatavilla", md)
+
+        y_url, g_url = build_news_links("NVDA", "NVIDIA Corporation")
+        self.assertIn(y_url, md)
+        self.assertIn(g_url, md)
+        self.assertIn("Miksi kurssi on nykyisellä tasolla?", md)
+        self.assertIn("Onko tulosjulkistus seuraavan 5 päivän sisällä?", md)
+        self.assertIn("KYLLÄ", md)
+        self.assertIn("vientirajoitukset, hallinto, oikeusjutut, johdon vaihdokset", md)
+
+
+class TestPaperTradingAndExitWarnings(unittest.TestCase):
+    def _strong_stock(self, ticker: str = "MSFT", price: float = 100.0) -> StockMetrics:
+        return StockMetrics(
+            ticker=ticker,
+            name="Strong Corp",
+            price=price,
+            change_pct=1.0,
+            pe_current=11.0,
+            pe_forward=12.0,
+            pe_hist_avg=16.0,
+            roe_pct=25.0,
+            roic_pct=25.0,
+            ev_to_gross_profit=6.0,
+            net_debt_to_ebitda=0.4,
+            fcf_positive=True,
+            pct_below_52w_high=-15.0,
+            above_sma200=True,
+            currency="USD",
+            sector="Technology",
+        )
+
+    def test_record_and_update_paper_trades_returns_alpha_and_7_30_90d_milestones(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = Path(tmpdir) / "data" / "paper_trades.json"
+            store = load_paper_trades(p_path)
+            day0 = datetime(2026, 9, 1, 18, 0, tzinfo=LOCAL_TZ)
+
+            trade, created = record_paper_trade(
+                store,
+                ticker="MSFT",
+                name="Microsoft",
+                score=95,
+                entry_price=100.0,
+                spy_entry_price=500.0,
+                report_filename="2026-09-01-MSFT.md",
+                currency="USD",
+                now_local=day0,
+            )
+            self.assertTrue(created)
+            self.assertEqual(trade["status"], "active")
+            # Duplikaatti samana päivänä ei lisäänny
+            _, created_dup = record_paper_trade(
+                store, "MSFT", "Microsoft", 96, 101.0, 501.0, now_local=day0
+            )
+            self.assertFalse(created_dup)
+            self.assertEqual(len(store["trades"]), 1)
+
+            # Lisätään päättynyt historiallinen kauppa
+            closed_trade, _ = record_paper_trade(
+                store, "AAPL", "Apple", 92, 200.0, 500.0, report_filename="2026-09-01-AAPL.md", now_local=day0
+            )
+            closed_trade["status"] = "closed"
+
+            # 7 pv päivitys
+            day7 = datetime(2026, 9, 8, 20, 0, tzinfo=LOCAL_TZ)
+            updated = update_paper_trades(store, {"MSFT": 105.0, "AAPL": 190.0}, spy_price=510.0, now_local=day7)
+            self.assertEqual(updated, 2)
+            self.assertEqual(trade["return_pct"], 5.0)
+            self.assertEqual(trade["spy_return_pct"], 2.0)
+            self.assertEqual(trade["alpha_pct"], 3.0)
+            self.assertEqual(trade["milestones"]["7d"]["return_pct"], 5.0)
+            self.assertIsNone(trade["milestones"]["30d"])
+            # Myös päättynyt kauppa päivittyy
+            self.assertEqual(closed_trade["return_pct"], -5.0)
+
+            # 30 pv päivitys (7d säilyy muuttumattomana)
+            day30 = datetime(2026, 10, 2, 20, 0, tzinfo=LOCAL_TZ)
+            update_paper_trades(store, {"MSFT": 112.0, "AAPL": 210.0}, spy_price=520.0, now_local=day30)
+            self.assertEqual(trade["milestones"]["7d"]["return_pct"], 5.0)
+            self.assertEqual(trade["milestones"]["30d"]["return_pct"], 12.0)
+            self.assertEqual(trade["milestones"]["30d"]["alpha_pct"], 8.0)
+
+            # 90 pv päivitys
+            day90 = datetime(2026, 12, 1, 20, 0, tzinfo=LOCAL_TZ)
+            update_paper_trades(store, {"MSFT": 120.0, "AAPL": 220.0}, spy_price=525.0, now_local=day90)
+            self.assertEqual(trade["milestones"]["90d"]["return_pct"], 20.0)
+            self.assertEqual(trade["milestones"]["90d"]["alpha_pct"], 15.0)
+
+            save_paper_trades(store, p_path)
+            reloaded = load_paper_trades(p_path)
+            stats = compute_paper_trading_stats(reloaded["trades"])
+            self.assertEqual(stats["total"], 2)
+            self.assertEqual(stats["active_count"], 1)
+            self.assertEqual(stats["closed_count"], 1)
+            self.assertEqual(stats["hit_rate_pct"], 100.0)
+            self.assertEqual(stats["avg_return_pct"], 15.0)
+
+            summary = generate_paper_trading_summary_markdown(reloaded, now_local=day90)
+            self.assertIn("# 📈 Paper Trading -seuranta", summary)
+            self.assertIn("Osumaprosentti", summary)
+            self.assertIn("100.0 %", summary)
+            self.assertIn("[MSFT](./2026-09-01-MSFT.md)", summary)
+            self.assertIn("[AAPL](./2026-09-01-AAPL.md)", summary)
+
+    def test_evaluate_exit_warning_triggers_on_score_below_65_red_flag_and_15pct_drop(self):
+        active_trade = {"ticker": "TEST", "status": "active", "entry_price": 100.0}
+        closed_trade = {"ticker": "TEST", "status": "closed", "entry_price": 100.0}
+
+        # Terve aktiivinen osake -> ei varoitusta
+        healthy = self._strong_stock("TEST", price=95.0)
+        self.assertEqual(evaluate_exit_warning(active_trade, healthy, evaluate_buy_opportunity(healthy)), [])
+
+        # Pisteet < 65 + vakavat punaiset liput + lasku >= 15 %
+        bad = StockMetrics(
+            ticker="TEST",
+            name="Bad Corp",
+            price=82.0,
+            change_pct=-5.0,
+            pe_current=30.0,
+            pe_forward=28.0,
+            pe_hist_avg=18.0,
+            roic_pct=5.0,
+            ev_to_gross_profit=22.0,
+            net_debt_to_ebitda=4.2,
+            fcf_positive=False,
+            pct_below_52w_high=-50.0,
+            above_sma200=False,
+        )
+        ev_bad = evaluate_buy_opportunity(bad)
+        reasons = evaluate_exit_warning(active_trade, bad, ev_bad)
+        self.assertTrue(any("alle 65/100" in r for r in reasons))
+        self.assertTrue(any("Negatiivinen vapaa kassavirta" in r for r in reasons))
+        self.assertTrue(any("Korkea velkaantuneisuus" in r for r in reasons))
+        self.assertTrue(any("alle SMA200" in r for r in reasons))
+        self.assertTrue(any("-18.0 %" in r for r in reasons))
+
+        # Closed-kauppa ei koskaan laukaise varoitusta
+        self.assertEqual(evaluate_exit_warning(closed_trade, bad, ev_bad), [])
+
+    def test_run_automatic_bot_records_paper_trade_and_updates_on_evening_digest(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            hist_path = base / "alert_history.json"
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+            published_batches = []
+
+            def fake_publish(paths):
+                published_batches.append([p.name for p in paths])
+                return True
+
+            strong = self._strong_stock("MSFT", price=100.0)
+            ctx_spy = compute_index_trend_from_closes("SPY", [500.0 + i * 0.1 for i in range(210)])
+            fake_ctx = MarketContext(
+                spy=ctx_spy,
+                qqq=None,
+                vix=16.0,
+                sector_etf_symbol="XLK",
+                sector_etf_label="Teknologia (XLK)",
+                sector_etf=None,
+            )
+
+            day1_buy = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[strong],
+                    now_local=day1_buy,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=fake_publish,
+                    paper_trades_path=paper_path,
+                    market_context_fn=lambda m: fake_ctx,
+                    spy_price_fn=lambda: ctx_spy.price,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+
+            self.assertTrue(paper_path.exists())
+            self.assertTrue((reports_dir / "paper-trading.md").exists())
+            self.assertIn("paper_trades.json", published_batches[0])
+            self.assertIn("paper-trading.md", published_batches[0])
+
+            # 8 pv myöhemmin iltakatsaus päivittää hinnan, SPY-ylituoton ja 7d välietapin
+            day8_evening = datetime(2026, 12, 16, 20, 10, tzinfo=LOCAL_TZ)
+            later_stock = self._strong_stock("MSFT", price=110.0)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[later_stock],
+                    now_local=day8_evening,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=fake_publish,
+                    paper_trades_path=paper_path,
+                    spy_price_fn=lambda: round(ctx_spy.price * 1.02, 2),
+                )
+                self.assertEqual(mock_send.call_count, 2)
+                titles = [c.kwargs["title"] for c in mock_send.call_args_list]
+                self.assertIn("OSTOHÄLYTYS: MSFT (100/100)", titles)
+                digest_call = next(
+                    c for c in mock_send.call_args_list if c.kwargs["title"] == "Iltapörssikatsaus (20:00)"
+                )
+                self.assertIn("paper-trading.md", digest_call.kwargs["click_url"])
+
+            store = load_paper_trades(paper_path)
+            t = store["trades"][0]
+            self.assertEqual(t["return_pct"], 10.0)
+            self.assertIsNotNone(t["milestones"]["7d"])
+
+    def test_run_automatic_bot_exit_warning_dedup_and_report_update(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            hist_path = base / "alert_history.json"
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+
+            # Alusta aktiivinen paper-kauppa ja raporttitiedosto
+            reports_dir.mkdir(parents=True, exist_ok=True)
+            report_file = reports_dir / "2026-12-01-MSFT.md"
+            report_file.write_text("# 🟢 Ostoraportti: Microsoft (MSFT)\n", encoding="utf-8")
+            store = load_paper_trades(paper_path)
+            record_paper_trade(
+                store,
+                ticker="MSFT",
+                name="Microsoft",
+                score=95,
+                entry_price=100.0,
+                spy_entry_price=500.0,
+                report_filename="2026-12-01-MSFT.md",
+                currency="USD",
+                now_local=datetime(2026, 12, 1, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            save_paper_trades(store, paper_path)
+
+            falling = StockMetrics(
+                ticker="MSFT",
+                name="Microsoft",
+                price=80.0,
+                change_pct=-4.0,
+                pe_current=28.0,
+                pe_forward=25.0,
+                pe_hist_avg=18.0,
+                roic_pct=8.0,
+                ev_to_gross_profit=21.0,
+                net_debt_to_ebitda=3.8,
+                fcf_positive=False,
+                pct_below_52w_high=-48.0,
+                above_sma200=False,
+                currency="USD",
+            )
+            day1 = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            day2 = datetime(2026, 12, 9, 19, 0, tzinfo=LOCAL_TZ)
+
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[falling],
+                    now_local=day1,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                kw = mock_send.call_args.kwargs
+                self.assertEqual(kw["title"], "VAROITUS / LUOPUMISTARKISTUS: MSFT")
+                self.assertIn("2026-12-01-MSFT.md", kw["click_url"])
+                self.assertIn("-20.0 %", kw["body"])
+                self.assertIn("Negatiivinen vapaa kassavirta", kw["body"])
+
+                # Raporttisivu päivittyi
+                updated_md = report_file.read_text(encoding="utf-8")
+                self.assertIn("## ⚠️ Varoitus / Luopumistarkistus", updated_md)
+                self.assertIn("Negatiivinen vapaa kassavirta", updated_md)
+
+                # Deduplikointiavain tallentui
+                hist = load_alert_history(hist_path)
+                self.assertIn(exit_warning_history_key("MSFT"), hist)
+
+                # Toinen ajo samana päivänä -> ei uutta varoitusta
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[falling],
+                    now_local=datetime(2026, 12, 8, 19, 30, tzinfo=LOCAL_TZ),
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+
+                # Seuraavana päivänä uusi varoitus sallitaan
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[falling],
+                    now_local=day2,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                )
+                self.assertEqual(mock_send.call_count, 2)
 
     def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
         with tempfile.TemporaryDirectory() as tmpdir:
