@@ -11,3 +11,4 @@ wheels/
 
 # Bot state
 alert_history.json
+fundamentals_cache.json

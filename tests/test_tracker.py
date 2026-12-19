@@ -2,7 +2,7 @@ import json
 import os
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from email.header import decode_header
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -11,28 +11,36 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 import tracker
+import universe
 from tracker import (
     EVENING_DIGEST_HISTORY_KEY,
     LOCAL_TZ,
     BuyEvaluation,
     StockMetrics,
+    _extract_series_from_download,
+    build_metrics_from_cache_and_price,
     can_send_buy_alert_today,
     can_send_evening_digest_today,
     compute_ev_to_gross_profit,
     compute_roic_pct,
     evaluate_buy_opportunity,
+    fetch_universe_metrics,
     fetch_watchlist_metrics,
     filter_watchlist,
     format_evening_message,
     format_morning_message,
     get_active_watchlist,
     get_us_session_info,
+    is_cache_entry_fresh,
     is_evening_digest_window,
     load_alert_history,
+    load_fundamentals_cache,
+    parse_universe_arg,
     record_buy_alert_sent,
     record_evening_digest_sent,
     run_automatic_bot,
     save_alert_history,
+    save_fundamentals_cache,
     send_ntfy_message,
     stock_to_metrics,
 )
@@ -905,6 +913,235 @@ class TestViewsAndScreener(unittest.TestCase):
         self.assertEqual(hits[0][1]["symbol"], "NEWBUY")
         self.assertEqual(hits[0][2].signal, "OSTA")
         self.assertEqual(hits[0][2].data_coverage_pct, 88.0)
+
+
+class TestUniverse(unittest.TestCase):
+    def test_index_counts_and_key_tickers(self):
+        self.assertEqual(len(universe.OMXH25_STOCKS), 25)
+        self.assertGreaterEqual(len(universe.NASDAQ100_STOCKS), 100)
+        self.assertGreaterEqual(len(universe.SP500_STOCKS), 500)
+
+        omxh_syms = {s for s, _ in universe.OMXH25_STOCKS}
+        self.assertIn("LUMO.HE", omxh_syms)
+        self.assertNotIn("KOJAMO.HE", omxh_syms)
+        self.assertIn("NESTE.HE", omxh_syms)
+
+        idx_stocks = universe.get_index_stocks()
+        idx_syms = [s["symbol"] for s in idx_stocks]
+        self.assertGreaterEqual(len(idx_syms), 520)
+        self.assertEqual(len(idx_syms), len(set(idx_syms)))
+        self.assertIn("INTC", idx_syms)
+        self.assertIn("BRK-B", idx_syms)
+        self.assertIn("NESTE.HE", idx_syms)
+
+    def test_normalize_yahoo_symbol(self):
+        self.assertEqual(universe.normalize_yahoo_symbol("brk.b"), "BRK-B")
+        self.assertEqual(universe.normalize_yahoo_symbol("BF.B"), "BF-B")
+        self.assertEqual(universe.normalize_yahoo_symbol("neste.he"), "NESTE.HE")
+        self.assertEqual(universe.normalize_yahoo_symbol("nda.fi", suffix=".HE"), "NDA-FI.HE")
+        self.assertEqual(universe.normalize_yahoo_symbol("   "), "")
+
+    def test_get_full_universe_prioritizes_defaults_and_deduplicates(self):
+        defaults = [{"symbol": "NESTE.HE", "name": "Oma Neste", "exchange": "Helsinki"}]
+        extras = [{"symbol": "TSM", "name": "TSMC", "exchange": "NYSE"}]
+        full = universe.get_full_universe(defaults, extras)
+        syms = [s["symbol"] for s in full]
+        self.assertEqual(syms[0], "NESTE.HE")
+        self.assertEqual(full[0]["name"], "Oma Neste")
+        self.assertEqual(syms[1], "TSM")
+        self.assertEqual(len(syms), len(set(syms)))
+        self.assertGreaterEqual(len(syms), 520)
+
+
+class TestFundamentalsCacheAndBulkScan(unittest.TestCase):
+    def test_cache_persistence_corrupt_and_freshness(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "fundamentals_cache.json"
+            self.assertEqual(load_fundamentals_cache(cache_path), {})
+
+            now_utc = datetime(2026, 12, 19, 12, 0, tzinfo=timezone.utc)
+            fresh_entry = {"updated_at": (now_utc - timedelta(hours=2)).isoformat(), "ttl_hours": 24.0}
+            expired_entry = {"updated_at": (now_utc - timedelta(hours=25)).isoformat(), "ttl_hours": 24.0}
+            self.assertTrue(is_cache_entry_fresh(fresh_entry, now_utc))
+            self.assertFalse(is_cache_entry_fresh(expired_entry, now_utc))
+            self.assertFalse(is_cache_entry_fresh({"updated_at": "invalid"}, now_utc))
+            self.assertFalse(is_cache_entry_fresh(None, now_utc))
+
+            save_fundamentals_cache({"MSFT": fresh_entry}, cache_path)
+            self.assertEqual(load_fundamentals_cache(cache_path)["MSFT"]["ttl_hours"], 24.0)
+
+            cache_path.write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(load_fundamentals_cache(cache_path), {})
+
+    def test_build_metrics_recalculates_live_ratios_and_guards_currency(self):
+        stock = {"symbol": "TEST", "name": "Test Corp", "exchange": "NASDAQ"}
+        price_info = {"price": 90.0, "change_pct": -2.5}
+        fund_same = {
+            "currency": "USD",
+            "financial_currency": "USD",
+            "fifty_two_high": 100.0,
+            "sma200": 80.0,
+            "trailing_eps": 6.0,
+            "forward_eps": 7.5,
+            "shares_outstanding": 10.0,
+            "total_debt": 200.0,
+            "total_cash": 100.0,
+            "gross_profit": 200.0,
+            "roic_pct": 22.0,
+            "roe_pct": 25.0,
+            "net_debt_to_ebitda": 0.5,
+            "fcf_positive": True,
+        }
+        m = build_metrics_from_cache_and_price(stock, price_info, fund_same)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.pct_below_52w_high, -10.0)
+        self.assertTrue(m.above_sma200)
+        self.assertEqual(m.pe_current, 15.0)
+        self.assertEqual(m.pe_forward, 12.0)
+        # live_mcap = 90 * 10 = 900; EV = 900 + 200 - 100 = 1000; EV/GP = 1000 / 200 = 5.0
+        self.assertEqual(m.ev_to_gross_profit, 5.0)
+
+        fund_mismatch = dict(fund_same, financial_currency="TWD", ev_to_gross_profit=9.9)
+        m_adr = build_metrics_from_cache_and_price(stock, price_info, fund_mismatch)
+        self.assertIsNone(m_adr.ev_to_gross_profit)
+        self.assertEqual(m_adr.roic_pct, 22.0)
+
+    def test_fetch_universe_metrics_respects_max_refresh_and_priority(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cache_path = Path(tmpdir) / "fundamentals_cache.json"
+            wl = [
+                {"symbol": "AAA", "name": "AAA", "exchange": "NASDAQ"},
+                {"symbol": "BBB", "name": "BBB", "exchange": "NASDAQ"},
+                {"symbol": "PRIO", "name": "PRIO", "exchange": "NASDAQ"},
+            ]
+            fake_prices = {
+                "AAA": {"price": 10.0, "change_pct": 1.0},
+                "BBB": {"price": 20.0, "change_pct": -1.0},
+                "PRIO": {"price": 30.0, "change_pct": 0.5},
+            }
+            refreshed_calls = []
+
+            def fake_snapshot(sym, fetch_statements=True, is_priority=False):
+                refreshed_calls.append((sym, is_priority))
+                return {
+                    "name": sym,
+                    "currency": "USD",
+                    "financial_currency": "USD",
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "ttl_hours": 24.0,
+                    "roic_pct": 20.0,
+                }
+
+            with patch.object(tracker, "fetch_bulk_prices", return_value=fake_prices), patch.object(
+                tracker, "_extract_fundamental_snapshot", side_effect=fake_snapshot
+            ):
+                metrics = fetch_universe_metrics(
+                    watchlist=wl,
+                    cache_path=cache_path,
+                    max_refresh=2,
+                    priority_symbols={"PRIO"},
+                    max_workers=1,
+                )
+
+            self.assertEqual(len(metrics), 3)
+            self.assertEqual(len(refreshed_calls), 2)
+            self.assertEqual(refreshed_calls[0], ("PRIO", True))
+            self.assertEqual(refreshed_calls[1], ("AAA", False))
+            saved = load_fundamentals_cache(cache_path)
+            self.assertIn("PRIO", saved)
+            self.assertIn("AAA", saved)
+            self.assertNotIn("BBB", saved)
+
+    def test_extract_series_from_download_multiindex_and_single_level(self):
+        idx = pd.date_range("2026-12-15", periods=2, freq="D")
+        single_df = pd.DataFrame({"Close": [10.0, 11.0]}, index=idx)
+        s_single = _extract_series_from_download(single_df, "MSFT", "Close")
+        self.assertEqual(list(s_single), [10.0, 11.0])
+
+        cols = pd.MultiIndex.from_product([["MSFT", "AAPL"], ["Close"]])
+        multi_df = pd.DataFrame([[100.0, 200.0], [101.0, 202.0]], index=idx, columns=cols)
+        s_multi = _extract_series_from_download(multi_df, "AAPL", "Close")
+        self.assertEqual(list(s_multi), [200.0, 202.0])
+        self.assertIsNone(_extract_series_from_download(multi_df, "UNKNOWN", "Close"))
+
+    def test_parse_universe_arg(self):
+        self.assertEqual(parse_universe_arg("all"), (True, tracker.DEFAULT_INDICES))
+        self.assertEqual(parse_universe_arg("default"), (False, ()))
+        self.assertEqual(parse_universe_arg("omxh25, nasdaq100"), (True, ("omxh25", "nasdaq100")))
+        self.assertEqual(parse_universe_arg("invalid"), (False, ()))
+
+    def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            strong = StockMetrics(
+                ticker="CONF",
+                name="Confirm Oyj",
+                price=100.0,
+                change_pct=1.0,
+                pe_current=11.0,
+                pe_forward=12.0,
+                pe_hist_avg=16.0,
+                roic_pct=25.0,
+                ev_to_gross_profit=6.0,
+                net_debt_to_ebitda=0.4,
+                fcf_positive=True,
+                pct_below_52w_high=-15.0,
+                above_sma200=True,
+            )
+            downgraded = StockMetrics(
+                ticker="CONF",
+                name="Confirm Oyj",
+                price=100.0,
+                change_pct=-5.0,
+                pe_current=11.0,
+                pe_forward=12.0,
+                pe_hist_avg=16.0,
+                roic_pct=25.0,
+                ev_to_gross_profit=6.0,
+                net_debt_to_ebitda=0.4,
+                fcf_positive=True,
+                pct_below_52w_high=-15.0,
+                above_sma200=False,  # punainen lippu
+            )
+            main_time = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+
+            # 1) Live-vahvistus pudottaa signaalin -> hälytys estetään
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[strong],
+                    now_local=main_time,
+                    history_path=hist_path,
+                    confirm_stock_fn=lambda sym: downgraded,
+                )
+                mock_send.assert_not_called()
+
+            # 2) Live-vahvistus vahvistaa OSTA -> hälytys lähtee vahvistetulla hinnalla
+            confirmed = StockMetrics(
+                ticker="CONF",
+                name="Confirm Oyj",
+                price=98.5,
+                change_pct=0.5,
+                pe_current=11.0,
+                pe_forward=12.0,
+                pe_hist_avg=16.0,
+                roic_pct=25.0,
+                ev_to_gross_profit=6.0,
+                net_debt_to_ebitda=0.4,
+                fcf_positive=True,
+                pct_below_52w_high=-15.0,
+                above_sma200=True,
+            )
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[strong],
+                    now_local=main_time,
+                    history_path=hist_path,
+                    confirm_stock_fn=lambda sym: confirmed,
+                )
+                mock_send.assert_called_once()
+                self.assertIn("98.50", mock_send.call_args.kwargs["body"])
 
 
 if __name__ == "__main__":

@@ -9,14 +9,19 @@ import os
 import sys
 import json
 import math
+import time
+import random
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from email.header import Header
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 from zoneinfo import ZoneInfo
 import requests
+
+from universe import INDEX_CATALOG, get_full_universe
 
 # --- ASETUKSET ---
 BUY_SCORE_THRESHOLD = 90
@@ -27,8 +32,13 @@ EXCLUDED_TICKERS: set[str] = set()
 LOCAL_TZ = ZoneInfo("Europe/Helsinki")
 US_ET_TZ = ZoneInfo("America/New_York")
 HISTORY_FILE = Path("alert_history.json")
+FUNDAMENTALS_CACHE_FILE = Path("fundamentals_cache.json")
+FUNDAMENTALS_TTL_HOURS = 24.0
+DEFAULT_MAX_REFRESH_PER_RUN = 150
+BULK_PRICE_CHUNK_SIZE = 50
 EVENING_DIGEST_HISTORY_KEY = "__EVENING_DIGEST__"
 DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
+DEFAULT_INDICES = ("omxh25", "nasdaq100", "sp500")
 
 
 # --- TIETORAKENTEET ---
@@ -554,21 +564,28 @@ def _resolve_live_price_and_change(info: dict, ticker) -> tuple[Optional[float],
     return price_num, prev_num, change, change_pct
 
 
-def fetch_stock_data(symbol):
-    import yfinance as yf
-    ticker = yf.Ticker(symbol)
-
-    # Haetaan tiedot
-    info = {}
-    try:
-        info = ticker.info or {}
-    except Exception:
-        info = {}
-
+def _compute_fundamentals_from_info(info: dict, ticker, fetch_statements: bool = True) -> dict:
+    """Laskee perustunnusluvut yfinance info-sanakirjasta sekä valinnaisista tilinpäätöstauluista."""
     currency = info.get("currency", "EUR")
-    price_num, prev_num, change, change_pct = _resolve_live_price_and_change(info, ticker)
+    trading_currency = str(info.get("currency") or "").upper()
+    financial_currency = str(info.get("financialCurrency") or "").upper()
+    same_currency = not trading_currency or not financial_currency or trading_currency == financial_currency
 
-    # Lasketaan lisämittarit StockMetrics / evaluate_buy_opportunity -arviointia varten
+    reg_price = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+    trailing_pe = _safe_float(info.get("trailingPE"))
+    forward_pe = _safe_float(info.get("forwardPE"))
+    market_cap = _safe_float(info.get("marketCap"))
+    shares_outstanding = _safe_float(info.get("sharesOutstanding"))
+    if (shares_outstanding is None or shares_outstanding <= 0) and market_cap and reg_price and reg_price > 0:
+        shares_outstanding = market_cap / reg_price
+
+    trailing_eps = _safe_float(info.get("trailingEps"))
+    if trailing_eps is None and reg_price and trailing_pe and trailing_pe > 0:
+        trailing_eps = reg_price / trailing_pe
+    forward_eps = _safe_float(info.get("forwardEps"))
+    if forward_eps is None and reg_price and forward_pe and forward_pe > 0:
+        forward_eps = reg_price / forward_pe
+
     roe_raw = _safe_float(info.get("returnOnEquity"))
     roe_pct = round(roe_raw * 100.0, 2) if roe_raw is not None else None
 
@@ -579,48 +596,47 @@ def fetch_stock_data(symbol):
     if total_debt is not None and total_cash is not None and ebitda is not None and ebitda > 0:
         net_debt_to_ebitda = round((total_debt - total_cash) / ebitda, 2)
 
-    # Tilinpäätösrivit ROIC- ja EV/GP-laskentaan (kevyt virheensieto -> fallback ROE / None)
     inc = None
     bs = None
-    try:
-        inc = ticker.income_stmt
-    except Exception:
-        inc = None
-    try:
-        bs = ticker.balance_sheet
-    except Exception:
-        bs = None
+    roic_pct = None
+    bs_debt = None
+    bs_cash = None
+    if fetch_statements and ticker is not None:
+        try:
+            inc = ticker.income_stmt
+        except Exception:
+            inc = None
+        try:
+            bs = ticker.balance_sheet
+        except Exception:
+            bs = None
 
-    ebit = _latest_statement_value(inc, ("EBIT", "Operating Income"))
-    tax_rate = _latest_statement_value(inc, ("Tax Rate For Calcs",))
-    if tax_rate is None:
-        tax_prov = _latest_statement_value(inc, ("Tax Provision",))
-        pretax = _latest_statement_value(inc, ("Pretax Income",))
-        if tax_prov is not None and pretax is not None and pretax > 0:
-            tax_rate = tax_prov / pretax
+        ebit = _latest_statement_value(inc, ("EBIT", "Operating Income"))
+        tax_rate = _latest_statement_value(inc, ("Tax Rate For Calcs",))
+        if tax_rate is None:
+            tax_prov = _latest_statement_value(inc, ("Tax Provision",))
+            pretax = _latest_statement_value(inc, ("Pretax Income",))
+            if tax_prov is not None and pretax is not None and pretax > 0:
+                tax_rate = tax_prov / pretax
 
-    bs_equity = _latest_statement_value(
-        bs, ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
-    )
-    bs_debt = _latest_statement_value(
-        bs, ("Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt")
-    )
-    bs_cash = _latest_statement_value(
-        bs, ("Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents")
-    )
-    roic_pct = compute_roic_pct(ebit, tax_rate, bs_equity, bs_debt, bs_cash)
+        bs_equity = _latest_statement_value(
+            bs, ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
+        )
+        bs_debt = _latest_statement_value(
+            bs, ("Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt")
+        )
+        bs_cash = _latest_statement_value(
+            bs, ("Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents")
+        )
+        roic_pct = compute_roic_pct(ebit, tax_rate, bs_equity, bs_debt, bs_cash)
 
-    # EV/GP lasketaan vain kun kaupankäynti- ja raportointivaluutta täsmäävät
-    trading_currency = str(info.get("currency") or "").upper()
-    financial_currency = str(info.get("financialCurrency") or "").upper()
-    same_currency = not trading_currency or not financial_currency or trading_currency == financial_currency
     gross_profit = _safe_float(info.get("grossProfits"))
-    if gross_profit is None:
+    if gross_profit is None and inc is not None:
         gross_profit = _latest_statement_value(inc, ("Gross Profit",))
     ev_debt = total_debt if total_debt is not None else bs_debt
     ev_cash = total_cash if total_cash is not None else bs_cash
     ev_to_gross_profit = (
-        compute_ev_to_gross_profit(info.get("marketCap"), ev_debt, ev_cash, gross_profit)
+        compute_ev_to_gross_profit(market_cap, ev_debt, ev_cash, gross_profit)
         if same_currency
         else None
     )
@@ -628,7 +644,48 @@ def fetch_stock_data(symbol):
     fcf = _safe_float(info.get("freeCashflow"))
     fcf_positive = (fcf > 0) if fcf is not None else None
 
-    high52 = _safe_float(info.get("fiftyTwoWeekHigh"))
+    return {
+        "currency": currency,
+        "financial_currency": financial_currency or None,
+        "trailing_pe": trailing_pe,
+        "forward_pe": forward_pe,
+        "pe_hist_avg": _safe_float(info.get("pe_hist_avg")),
+        "trailing_eps": trailing_eps,
+        "forward_eps": forward_eps,
+        "roe_pct": roe_pct,
+        "roic_pct": roic_pct,
+        "total_debt": ev_debt,
+        "total_cash": ev_cash,
+        "ebitda": ebitda,
+        "gross_profit": gross_profit,
+        "ev_to_gross_profit": ev_to_gross_profit,
+        "net_debt_to_ebitda": net_debt_to_ebitda,
+        "fcf_positive": fcf_positive,
+        "market_cap": market_cap,
+        "shares_outstanding": shares_outstanding,
+        "fifty_two_high": _safe_float(info.get("fiftyTwoWeekHigh")),
+        "fifty_two_low": _safe_float(info.get("fiftyTwoWeekLow")),
+        "sma200": _safe_float(info.get("twoHundredDayAverage")),
+        "dividend_yield": info.get("dividendYield"),
+        "target_price": _safe_float(info.get("targetMeanPrice")),
+        "recommendation": info.get("recommendationKey"),
+    }
+
+
+def fetch_stock_data(symbol):
+    import yfinance as yf
+    ticker = yf.Ticker(symbol)
+
+    info = {}
+    try:
+        info = ticker.info or {}
+    except Exception:
+        info = {}
+
+    price_num, prev_num, change, change_pct = _resolve_live_price_and_change(info, ticker)
+    fund = _compute_fundamentals_from_info(info, ticker, fetch_statements=True)
+
+    high52 = fund["fifty_two_high"]
     pct_below_52w_high = None
     if price_num is not None and price_num > 0 and high52 is not None and high52 > 0:
         pct_below_52w_high = round(((price_num - high52) / high52) * 100.0, 2)
@@ -637,7 +694,7 @@ def fetch_stock_data(symbol):
         if hi_chg is not None:
             pct_below_52w_high = round(hi_chg * 100.0, 2)
 
-    sma200 = _safe_float(info.get("twoHundredDayAverage"))
+    sma200 = fund["sma200"]
     above_sma200 = None
     if price_num is not None and price_num > 0 and sma200 is not None and sma200 > 0:
         above_sma200 = price_num > sma200
@@ -649,28 +706,28 @@ def fetch_stock_data(symbol):
     return {
         "symbol": symbol,
         "name": info.get("shortName") or info.get("longName") or symbol,
-        "currency": currency,
+        "currency": fund["currency"],
         "price": price_num,
         "prev_close": prev_num,
         "change": change,
         "change_pct": change_pct,
-        "trailing_pe": _safe_float(info.get("trailingPE")),
-        "forward_pe": _safe_float(info.get("forwardPE")),
-        "pe_hist_avg": _safe_float(info.get("pe_hist_avg")),
-        "roe_pct": roe_pct,
-        "roic_pct": roic_pct,
-        "ev_to_gross_profit": ev_to_gross_profit,
-        "net_debt_to_ebitda": net_debt_to_ebitda,
-        "fcf_positive": fcf_positive,
+        "trailing_pe": fund["trailing_pe"],
+        "forward_pe": fund["forward_pe"],
+        "pe_hist_avg": fund["pe_hist_avg"],
+        "roe_pct": fund["roe_pct"],
+        "roic_pct": fund["roic_pct"],
+        "ev_to_gross_profit": fund["ev_to_gross_profit"],
+        "net_debt_to_ebitda": fund["net_debt_to_ebitda"],
+        "fcf_positive": fund["fcf_positive"],
         "pct_below_52w_high": pct_below_52w_high,
         "above_sma200": above_sma200,
         "sma200": sma200,
-        "market_cap": info.get("marketCap"),
-        "dividend_yield": info.get("dividendYield"),
-        "fifty_two_low": _safe_float(info.get("fiftyTwoWeekLow")),
+        "market_cap": fund["market_cap"],
+        "dividend_yield": fund["dividend_yield"],
+        "fifty_two_low": fund["fifty_two_low"],
         "fifty_two_high": high52,
-        "target_price": _safe_float(info.get("targetMeanPrice")),
-        "recommendation": info.get("recommendationKey"),
+        "target_price": fund["target_price"],
+        "recommendation": fund["recommendation"],
     }
 
 def print_rich_table(stock_items):
@@ -1064,12 +1121,14 @@ def run_automatic_bot(
     token: Optional[str] = None,
     now_local: Optional[datetime] = None,
     history_path: Optional[Path] = None,
+    confirm_stock_fn: Optional[Callable[[str], Optional[StockMetrics]]] = None,
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
     1) Suodattaa seurantalistan EXCLUDED_TICKERS-asetuksen mukaisesti.
     2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
        ilman punaisia lippuja aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
+       Jos confirm_stock_fn on annettu, vahvistaa ehdokkaan live-datalla ennen lähetystä.
     3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
        (enintään kerran päivässä, paitsi force_evening_digest=True).
     """
@@ -1087,35 +1146,50 @@ def run_automatic_bot(
     # A. Automaattiset 90+ ostohälytykset (myös yökaupassa, kunhan markkina on auki)
     alerts_sent = 0
     if session_open:
-        for m, ev in evaluated:
+        for idx, (m, ev) in enumerate(evaluated):
             if (
                 ev.signal == "OSTA"
                 and ev.score >= BUY_SCORE_THRESHOLD
                 and not ev.red_flags
                 and can_send_buy_alert_today(m.ticker, ev.score, history, current_local)
             ):
-                reasons_txt = " | ".join(ev.reasons) if ev.reasons else "Vahvat perustekijät"
+                alert_m, alert_ev = m, ev
+                if confirm_stock_fn is not None:
+                    confirmed_m = confirm_stock_fn(m.ticker)
+                    if confirmed_m is None:
+                        continue
+                    confirmed_ev = evaluate_buy_opportunity(confirmed_m)
+                    evaluated[idx] = (confirmed_m, confirmed_ev)
+                    if (
+                        confirmed_ev.signal != "OSTA"
+                        or confirmed_ev.score < BUY_SCORE_THRESHOLD
+                        or confirmed_ev.red_flags
+                    ):
+                        continue
+                    alert_m, alert_ev = confirmed_m, confirmed_ev
+
+                reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
                 liquidity_note = (
                     "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
                     if thin_liquidity
                     else ""
                 )
-                missing_txt = f"\nPuuttuu: {', '.join(ev.missing_fields)}" if ev.missing_fields else ""
+                missing_txt = f"\nPuuttuu: {', '.join(alert_ev.missing_fields)}" if alert_ev.missing_fields else ""
 
                 alert_body = (
-                    f"OSTO 90+: {m.name} ({m.ticker}) — {ev.score}/100 p (data {ev.data_coverage_pct:.0f} %)\n"
-                    f"Hinta: {m.price:.2f} ({m.change_pct:+.2f} %) | {session_label}\n"
+                    f"OSTO 90+: {alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)\n"
+                    f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {session_label}\n"
                     f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}"
                 )
                 send_ntfy_message(
                     topic_url=topic_url,
-                    title=f"OSTOHÄLYTYS: {m.ticker} ({ev.score}/100)",
+                    title=f"OSTOHÄLYTYS: {alert_m.ticker} ({alert_ev.score}/100)",
                     body=alert_body,
                     priority="urgent",
                     tags=["rotating_light", "chart_with_upwards_trend"],
                     token=token,
                 )
-                record_buy_alert_sent(m.ticker, ev.score, history, current_local)
+                record_buy_alert_sent(alert_m.ticker, alert_ev.score, history, current_local)
                 alerts_sent += 1
 
     if alerts_sent:
@@ -1129,7 +1203,7 @@ def run_automatic_bot(
     )
     if should_send_digest:
         top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
-        lines = [f"Iltakatsaus 20:00 ({session_label}):"]
+        lines = [f"Iltakatsaus 20:00 ({session_label}, {len(evaluated)} osaketta):"]
         if not top_sorted:
             lines.append("Ei seurattavia osakkeita.")
         else:
@@ -1158,15 +1232,402 @@ def run_automatic_bot(
     )
 
 
-def get_active_watchlist(stocks=None, include_opportunities: bool = True) -> list[dict]:
-    """Palauttaa suodatetun ja deduplikoitujen seurantaosakkeiden listan (EXCLUDED_TICKERS pois)."""
+# --- 6. LAAJAN UNIVERSUMIN MASSAHINTA- & VÄLIMUISTIHAKU ---
+def load_fundamentals_cache(path: Optional[Path] = None) -> dict[str, dict]:
+    target = path if path is not None else FUNDAMENTALS_CACHE_FILE
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_fundamentals_cache(cache: dict[str, dict], path: Optional[Path] = None) -> None:
+    target = path if path is not None else FUNDAMENTALS_CACHE_FILE
+    target.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def is_cache_entry_fresh(entry: Optional[dict], now_utc: Optional[datetime] = None) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    updated_raw = entry.get("updated_at")
+    if not updated_raw:
+        return False
+    try:
+        updated_dt = datetime.fromisoformat(str(updated_raw).replace("Z", "+00:00"))
+        if updated_dt.tzinfo is None:
+            updated_dt = updated_dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return False
+    ttl_hours = _safe_float(entry.get("ttl_hours")) or FUNDAMENTALS_TTL_HOURS
+    current_utc = (now_utc or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    age_hours = (current_utc - updated_dt.astimezone(timezone.utc)).total_seconds() / 3600.0
+    return 0.0 <= age_hours < ttl_hours
+
+
+def _extract_series_from_download(df, symbol: str, field_name: str = "Close"):
+    """Poimii yksittäisen osakkeen hintasarjan sekä MultiIndex- että yksitasoisesta yf.download-tuloksesta."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    try:
+        if getattr(df.columns, "nlevels", 1) > 1:
+            if symbol in df.columns.get_level_values(0):
+                sub = df[symbol]
+                return sub[field_name].dropna() if field_name in sub.columns else None
+            return None
+        return df[field_name].dropna() if field_name in df.columns else None
+    except Exception:
+        return None
+
+
+def fetch_bulk_prices(
+    symbols: list[str],
+    include_extended: bool = False,
+    chunk_size: int = BULK_PRICE_CHUNK_SIZE,
+    sleep_seconds: float = 0.75,
+) -> dict[str, dict]:
+    """Hakee tuoreimmat kurssit ja päivän muutoksen erissä yf.download()-massahaulla."""
+    import yfinance as yf
+
+    prices: dict[str, dict] = {}
+    clean_symbols = [s.strip().upper() for s in symbols if s and s.strip()]
+    if not clean_symbols:
+        return prices
+
+    step = max(1, int(chunk_size))
+    for i in range(0, len(clean_symbols), step):
+        chunk = clean_symbols[i : i + step]
+        try:
+            df = yf.download(
+                chunk,
+                period="5d",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                progress=False,
+                threads=True,
+            )
+            for sym in chunk:
+                series = _extract_series_from_download(df, sym, "Close")
+                if series is None or len(series) == 0:
+                    continue
+                last_price = _safe_float(series.iloc[-1])
+                if last_price is None or last_price <= 0:
+                    continue
+                prev_close = _safe_float(series.iloc[-2]) if len(series) >= 2 else None
+                chg_pct = (
+                    ((last_price - prev_close) / prev_close) * 100.0
+                    if (prev_close is not None and prev_close > 0)
+                    else 0.0
+                )
+                prices[sym] = {
+                    "price": last_price,
+                    "prev_close": prev_close,
+                    "reg_close": last_price,
+                    "change_pct": round(chg_pct, 4),
+                }
+        except Exception as e:
+            print(f"⚠️  Virhe massahintahaussa (erä {i // step + 1}): {e}")
+
+        if include_extended:
+            try:
+                ext_df = yf.download(
+                    chunk,
+                    period="2d",
+                    interval="15m",
+                    prepost=True,
+                    group_by="ticker",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=True,
+                )
+                for sym in chunk:
+                    if sym not in prices:
+                        continue
+                    ext_series = _extract_series_from_download(ext_df, sym, "Close")
+                    if ext_series is None or len(ext_series) == 0:
+                        continue
+                    ext_price = _safe_float(ext_series.iloc[-1])
+                    if ext_price is None or ext_price <= 0:
+                        continue
+                    ref_close = prices[sym].get("reg_close") or prices[sym].get("prev_close")
+                    prices[sym]["price"] = ext_price
+                    if ref_close is not None and ref_close > 0:
+                        prices[sym]["change_pct"] = round(((ext_price - ref_close) / ref_close) * 100.0, 4)
+            except Exception as e:
+                print(f"⚠️  Virhe laajennettujen tuntien hintahaussa (erä {i // step + 1}): {e}")
+
+        if i + step < len(clean_symbols) and sleep_seconds > 0:
+            time.sleep(sleep_seconds)
+
+    return prices
+
+
+def _extract_fundamental_snapshot(
+    symbol: str,
+    fetch_statements: bool = True,
+    is_priority: bool = False,
+) -> Optional[dict]:
+    """Hakee yksittäisen osakkeen tunnusluvut välimuistiin kevyellä retry/backoffilla."""
+    import yfinance as yf
+
+    last_err = None
+    for attempt in range(2):
+        try:
+            ticker = yf.Ticker(symbol)
+            info = ticker.info or {}
+            if not info:
+                return None
+
+            base_fund = _compute_fundamentals_from_info(
+                info,
+                ticker if (fetch_statements and is_priority) else None,
+                fetch_statements=(fetch_statements and is_priority),
+            )
+
+            # Haetaan raskaampi tuloslaskelma/tase (ROIC) ei-prioriteettiosakkeille vain lupaaville ehdokkaille
+            if fetch_statements and not is_priority:
+                price_num = _safe_float(info.get("currentPrice") or info.get("regularMarketPrice"))
+                high52 = base_fund["fifty_two_high"]
+                sma200 = base_fund["sma200"]
+                pre_metrics = StockMetrics(
+                    ticker=symbol,
+                    name=info.get("shortName") or symbol,
+                    price=price_num if price_num is not None else 0.0,
+                    change_pct=0.0,
+                    pe_current=base_fund["trailing_pe"],
+                    pe_forward=base_fund["forward_pe"],
+                    pe_hist_avg=base_fund["pe_hist_avg"],
+                    roe_pct=base_fund["roe_pct"],
+                    net_debt_to_ebitda=base_fund["net_debt_to_ebitda"],
+                    fcf_positive=base_fund["fcf_positive"],
+                    pct_below_52w_high=(
+                        round(((price_num - high52) / high52) * 100.0, 2)
+                        if (price_num and high52 and high52 > 0)
+                        else None
+                    ),
+                    above_sma200=(price_num > sma200 if (price_num and sma200 and sma200 > 0) else None),
+                    ev_to_gross_profit=base_fund["ev_to_gross_profit"],
+                )
+                pre_ev = evaluate_buy_opportunity(pre_metrics)
+                if not pre_ev.red_flags or pre_ev.score >= WATCH_SCORE_THRESHOLD:
+                    base_fund = _compute_fundamentals_from_info(info, ticker, fetch_statements=True)
+
+            base_fund["name"] = info.get("shortName") or info.get("longName") or symbol
+            base_fund["updated_at"] = datetime.now(timezone.utc).isoformat()
+            base_fund["ttl_hours"] = round(random.uniform(20.0, 28.0), 2)
+            return base_fund
+        except Exception as e:
+            last_err = e
+            if attempt == 0:
+                time.sleep(0.8 + random.uniform(0.1, 0.5))
+
+    if last_err is not None:
+        print(f"⚠️  Tunnuslukuhaku epäonnistui ({symbol}): {last_err}")
+    return None
+
+
+def build_metrics_from_cache_and_price(
+    stock: dict,
+    price_info: Optional[dict],
+    fund_entry: Optional[dict],
+) -> Optional[StockMetrics]:
+    """Yhdistää live-hinnan ja välimuistin tunnusluvut dynaamisesti StockMetrics-olioksi."""
+    if not price_info:
+        return None
+    live_price = _safe_float(price_info.get("price"))
+    if live_price is None or live_price <= 0:
+        return None
+    live_chg = _safe_float(price_info.get("change_pct")) or 0.0
+
+    entry = fund_entry if isinstance(fund_entry, dict) else {}
+    sym = stock.get("symbol", "").strip().upper()
+    name = stock.get("name") or entry.get("name") or sym
+
+    high52 = _safe_float(entry.get("fifty_two_high"))
+    pct_below_52w_high = (
+        round(((live_price - high52) / high52) * 100.0, 2)
+        if (high52 is not None and high52 > 0)
+        else None
+    )
+
+    sma200 = _safe_float(entry.get("sma200"))
+    above_sma200 = (live_price > sma200) if (sma200 is not None and sma200 > 0) else None
+
+    trailing_eps = _safe_float(entry.get("trailing_eps"))
+    pe_current = (
+        round(live_price / trailing_eps, 2)
+        if (trailing_eps is not None and trailing_eps > 0)
+        else _safe_float(entry.get("trailing_pe"))
+    )
+
+    forward_eps = _safe_float(entry.get("forward_eps"))
+    pe_forward = (
+        round(live_price / forward_eps, 2)
+        if (forward_eps is not None and forward_eps > 0)
+        else _safe_float(entry.get("forward_pe"))
+    )
+
+    trading_currency = str(entry.get("currency") or "").upper()
+    financial_currency = str(entry.get("financial_currency") or "").upper()
+    same_currency = not trading_currency or not financial_currency or trading_currency == financial_currency
+
+    ev_to_gross_profit = None
+    if same_currency:
+        shares = _safe_float(entry.get("shares_outstanding"))
+        live_mcap = (
+            live_price * shares
+            if (shares is not None and shares > 0)
+            else _safe_float(entry.get("market_cap"))
+        )
+        ev_to_gross_profit = compute_ev_to_gross_profit(
+            live_mcap,
+            entry.get("total_debt"),
+            entry.get("total_cash"),
+            entry.get("gross_profit"),
+        )
+        if ev_to_gross_profit is None:
+            ev_to_gross_profit = _safe_float(entry.get("ev_to_gross_profit"))
+
+    return StockMetrics(
+        ticker=sym,
+        name=name,
+        price=live_price,
+        change_pct=live_chg,
+        pe_current=pe_current,
+        pe_forward=pe_forward,
+        pe_hist_avg=_safe_float(entry.get("pe_hist_avg")),
+        roe_pct=_safe_float(entry.get("roe_pct")),
+        net_debt_to_ebitda=_safe_float(entry.get("net_debt_to_ebitda")),
+        fcf_positive=entry.get("fcf_positive"),
+        pct_below_52w_high=pct_below_52w_high,
+        above_sma200=above_sma200,
+        roic_pct=_safe_float(entry.get("roic_pct")),
+        ev_to_gross_profit=ev_to_gross_profit,
+    )
+
+
+def fetch_universe_metrics(
+    watchlist: Optional[list[dict]] = None,
+    extra_tickers: Optional[Iterable[str]] = None,
+    cache_path: Optional[Path] = None,
+    max_refresh: int = DEFAULT_MAX_REFRESH_PER_RUN,
+    include_extended: bool = False,
+    priority_symbols: Optional[Iterable[str]] = None,
+    max_workers: int = 4,
+) -> list[StockMetrics]:
+    """
+    Hakee laajan universumin kurssit massahaulla ja päivittää vanhentuneet/puuttuvat
+    tunnusluvut porrastetusti välimuistiin (fundamentals_cache.json).
+    """
+    items = list(watchlist) if watchlist is not None else get_active_watchlist()
+    if extra_tickers:
+        existing = {item["symbol"].strip().upper() for item in items}
+        for sym in filter_watchlist(extra_tickers):
+            if sym not in existing:
+                items.append({"symbol": sym, "name": sym, "exchange": "Custom"})
+                existing.add(sym)
+
+    symbols = [item["symbol"].strip().upper() for item in items]
+    priority_set = {
+        s.strip().upper()
+        for s in (priority_symbols if priority_symbols is not None else (d["symbol"] for d in DEFAULT_STOCKS))
+    }
+
+    t0 = time.time()
+    prices = fetch_bulk_prices(symbols, include_extended=include_extended)
+    price_elapsed = time.time() - t0
+
+    cache_target = cache_path if cache_path is not None else FUNDAMENTALS_CACHE_FILE
+    cache = load_fundamentals_cache(cache_target)
+    now_utc = datetime.now(timezone.utc)
+
+    # Prioriteettijärjestys: 1) omat osakkeet (vanhentuneet/puuttuvat), 2) puuttuvat, 3) vanhimmat vanhentuneet
+    priority_stale: list[str] = []
+    missing_syms: list[str] = []
+    stale_syms: list[tuple[str, str]] = []
+    for sym in symbols:
+        entry = cache.get(sym)
+        if is_cache_entry_fresh(entry, now_utc):
+            continue
+        if sym in priority_set:
+            priority_stale.append(sym)
+        elif not isinstance(entry, dict) or not entry.get("updated_at"):
+            missing_syms.append(sym)
+        else:
+            stale_syms.append((str(entry.get("updated_at")), sym))
+    stale_syms.sort(key=lambda pair: pair[0])
+
+    candidates = priority_stale + missing_syms + [sym for _, sym in stale_syms]
+    if max_refresh and max_refresh > 0:
+        to_refresh = candidates[:max_refresh]
+    else:
+        to_refresh = candidates
+
+    refreshed_ok = 0
+    if to_refresh:
+        workers = max(1, min(int(max_workers), len(to_refresh)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(_extract_fundamental_snapshot, sym, True, sym in priority_set): sym
+                for sym in to_refresh
+            }
+            for fut in as_completed(futures):
+                sym = futures[fut]
+                try:
+                    snap = fut.result()
+                    if snap:
+                        cache[sym] = snap
+                        refreshed_ok += 1
+                except Exception:
+                    pass
+        save_fundamentals_cache(cache, cache_target)
+
+    metrics_list: list[StockMetrics] = []
+    for stock in items:
+        sym = stock["symbol"].strip().upper()
+        m = build_metrics_from_cache_and_price(stock, prices.get(sym), cache.get(sym))
+        if m is not None:
+            metrics_list.append(m)
+
+    total_elapsed = time.time() - t0
+    print(
+        f"📦 Universumihaku valmis {total_elapsed:.1f}s (hinnat {price_elapsed:.1f}s) — "
+        f"hintoja {len(prices)}/{len(symbols)}, välimuisti päivitetty {refreshed_ok}/{len(to_refresh)} "
+        f"(jonossa {max(0, len(candidates) - len(to_refresh))}), arvioitavia {len(metrics_list)}."
+    )
+    return metrics_list
+
+
+def parse_universe_arg(universe_arg: str) -> tuple[bool, tuple[str, ...]]:
+    """Jäsentää --universe-parametrin (all, default tai pilkulla erotetut indeksit)."""
+    raw = (universe_arg or "all").strip().lower()
+    if raw == "all":
+        return True, DEFAULT_INDICES
+    if raw == "default":
+        return False, ()
+    parts = tuple(p.strip() for p in raw.split(",") if p.strip() in INDEX_CATALOG)
+    return bool(parts), parts
+
+
+def get_active_watchlist(
+    stocks=None,
+    include_opportunities: bool = True,
+    indices: Optional[Iterable[str]] = None,
+) -> list[dict]:
+    """Palauttaa suodatetun ja deduplikoitujen seurantaosakkeiden listan."""
     base_items = list(stocks) if stocks is not None else list(DEFAULT_STOCKS)
     if include_opportunities:
-        base_items.extend(OPPORTUNITY_STOCKS)
+        selected_indices = tuple(indices) if indices is not None else DEFAULT_INDICES
+        combined = get_full_universe(base_items, OPPORTUNITY_STOCKS, indices=selected_indices)
+    else:
+        combined = list(base_items)
 
     by_symbol: dict[str, dict] = {}
     ordered_raw: list[str] = []
-    for entry in base_items:
+    for entry in combined:
         sym = entry["symbol"].strip().upper()
         if sym not in by_symbol:
             by_symbol[sym] = entry
@@ -1321,8 +1782,10 @@ def main():
     parser.add_argument("--notify", "-n", action="store_true", help="Lähetä perus push-ilmoitus puhelimeen (ntfy.sh)")
     parser.add_argument("--morning", action="store_true", help="🌅 Lähetä aamulähetys — pörssi aukeaa 5min päästä")
     parser.add_argument("--evening", action="store_true", help="🌆 Lähetä iltakatsaus — päivän yhteenveto, voittajat & häviäjät, uutiset")
-    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen 23/5 sijoitusbotti (90+ ostohälytykset + klo 20:00 iltakatsaus)")
+    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen 23/5 sijoitusbotti (OMXH25 + Nasdaq 100 + S&P 500)")
     parser.add_argument("--evening-digest", action="store_true", help="Pakota klo 20:00 iltapörssikatsauksen lähetys automaattibotilla")
+    parser.add_argument("--universe", type=str, default="all", help="Seurantauniversumi --auto-ajolle: all, default tai omxh25,nasdaq100,sp500")
+    parser.add_argument("--max-refresh", type=int, default=DEFAULT_MAX_REFRESH_PER_RUN, help="Välimuistista päivitettävien osakkeiden enimmäismäärä per ajo (0 = kaikki)")
     parser.add_argument("--topic-url", type=str, default=os.environ.get("NTFY_TOPIC_URL", DEFAULT_NTFY_TOPIC_URL), help="ntfy.sh topic-URL")
     parser.add_argument("--token", type=str, default=os.environ.get("NTFY_TOKEN"), help="Valinnainen ntfy Bearer-token")
     parser.add_argument("--add", "-a", type=str, help="Lisää uusi symboli tilapäisesti mukaan seurantaan")
@@ -1343,12 +1806,35 @@ def main():
         return
 
     if args.auto or args.evening_digest:
-        stocks = fetch_watchlist_metrics(extra_tickers=[args.add] if args.add else None)
+        include_indices, selected_indices = parse_universe_arg(args.universe)
+        watchlist = get_active_watchlist(
+            include_opportunities=include_indices,
+            indices=selected_indices if include_indices else (),
+        )
+        _, _, thin_liquidity = get_us_session_info()
+        stocks = fetch_universe_metrics(
+            watchlist=watchlist,
+            extra_tickers=[args.add] if args.add else None,
+            max_refresh=args.max_refresh,
+            include_extended=thin_liquidity,
+        )
+
+        def _confirm_live(symbol: str) -> Optional[StockMetrics]:
+            try:
+                data = fetch_stock_data(symbol)
+                if data.get("price") is None:
+                    return None
+                return stock_to_metrics(data)
+            except Exception as e:
+                print(f"⚠️  Live-varmennus epäonnistui ({symbol}): {e}")
+                return None
+
         run_automatic_bot(
             topic_url=args.topic_url,
             stocks=stocks,
             force_evening_digest=args.evening_digest,
             token=args.token,
+            confirm_stock_fn=_confirm_live,
         )
         return
 

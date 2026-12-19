@@ -24,6 +24,7 @@ concurrency:
 jobs:
   market-briefing:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Hae koodivarasto
         uses: actions/checkout@v4
@@ -33,12 +34,15 @@ jobs:
         with:
           version: "latest"
 
-      - name: Palauta ja tallenna hälytyshistoria (deduplikointi)
+      - name: Palauta ja tallenna hälytyshistoria ja tunnuslukuvälimuisti
         uses: actions/cache@v4
         with:
-          path: alert_history.json
-          key: alert-history-${{ github.run_id }}
+          path: |
+            alert_history.json
+            fundamentals_cache.json
+          key: bot-state-${{ github.run_id }}
           restore-keys: |
+            bot-state-
             alert-history-
 
       - name: Aja automaattinen sijoitusbotti
