@@ -21,7 +21,7 @@ from typing import Callable, Iterable, Optional
 from zoneinfo import ZoneInfo
 import requests
 
-from universe import INDEX_CATALOG, get_full_universe
+from universe import ALL_INDICES, ASIA_INDICES, INDEX_ALIASES, INDEX_CATALOG, get_full_universe
 
 # --- ASETUKSET ---
 BUY_SCORE_THRESHOLD = 90
@@ -31,6 +31,11 @@ EXCLUDED_TICKERS: set[str] = set()
 
 LOCAL_TZ = ZoneInfo("Europe/Helsinki")
 US_ET_TZ = ZoneInfo("America/New_York")
+TOKYO_TZ = ZoneInfo("Asia/Tokyo")
+SEOUL_TZ = ZoneInfo("Asia/Seoul")
+HK_TZ = ZoneInfo("Asia/Hong_Kong")
+TAIPEI_TZ = ZoneInfo("Asia/Taipei")
+SINGAPORE_TZ = ZoneInfo("Asia/Singapore")
 HISTORY_FILE = Path("alert_history.json")
 FUNDAMENTALS_CACHE_FILE = Path("fundamentals_cache.json")
 FUNDAMENTALS_TTL_HOURS = 24.0
@@ -38,7 +43,7 @@ DEFAULT_MAX_REFRESH_PER_RUN = 150
 BULK_PRICE_CHUNK_SIZE = 50
 EVENING_DIGEST_HISTORY_KEY = "__EVENING_DIGEST__"
 DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
-DEFAULT_INDICES = ("omxh25", "nasdaq100", "sp500")
+DEFAULT_INDICES = ALL_INDICES
 
 
 # --- TIETORAKENTEET ---
@@ -277,6 +282,42 @@ def get_us_session_info(now_utc: Optional[datetime] = None) -> tuple[str, bool, 
     if minutes >= 1260 or minutes < 240:
         return "Yökauppa (23/5, ohut likviditeetti)", True, True
     return "Huoltotauko (20:00–21:00 ET)", False, True
+
+
+def _check_asian_session(
+    now_utc: Optional[datetime],
+    tz: ZoneInfo,
+    label_prefix: str,
+    open_min: int,
+    close_min: int,
+    hours_text: str,
+) -> tuple[str, bool, bool]:
+    dt_local = (now_utc or datetime.now(ZoneInfo("UTC"))).astimezone(tz)
+    if dt_local.weekday() >= 5:
+        return f"{label_prefix} viikonloppu (markkina kiinni)", False, True
+    minutes = dt_local.hour * 60 + dt_local.minute
+    if open_min <= minutes <= close_min:
+        return f"{label_prefix} pääsessio ({hours_text})", True, False
+    return f"{label_prefix} (markkina kiinni)", False, True
+
+
+def get_stock_session_info(symbol: str, now_utc: Optional[datetime] = None) -> tuple[str, bool, bool]:
+    """
+    Palauttaa osakekohtaisen (session_kuvaus, sallitaanko_ostohalytys, onko_ohut_likviditeetti).
+    Tukee Aasian pörssejä (.T, .KS/.KQ, .HK, .TW/.TWO, .SI); muut reititetään US 23/5 -sessiologiikkaan.
+    """
+    sym = (symbol or "").strip().upper()
+    if sym.endswith(".T"):
+        return _check_asian_session(now_utc, TOKYO_TZ, "Tokio", 540, 930, "09:00–15:30 JST")
+    if sym.endswith((".KS", ".KQ")):
+        return _check_asian_session(now_utc, SEOUL_TZ, "Soul", 540, 930, "09:00–15:30 KST")
+    if sym.endswith(".HK"):
+        return _check_asian_session(now_utc, HK_TZ, "Hongkong", 570, 960, "09:30–16:00 HKT")
+    if sym.endswith((".TW", ".TWO")):
+        return _check_asian_session(now_utc, TAIPEI_TZ, "Taipei", 540, 810, "09:00–13:30 TST")
+    if sym.endswith(".SI"):
+        return _check_asian_session(now_utc, SINGAPORE_TZ, "Singapore", 540, 1020, "09:00–17:00 SGT")
+    return get_us_session_info(now_utc)
 
 
 # --- 3. KRIITTINEN 90/100 OSTOANALYYSI (PUUTTUVIEN LUKUJEN SKAALAUKSELLA) ---
@@ -1143,54 +1184,59 @@ def run_automatic_bot(
             continue
         evaluated.append((m, evaluate_buy_opportunity(m)))
 
-    # A. Automaattiset 90+ ostohälytykset (myös yökaupassa, kunhan markkina on auki)
+    # A. Automaattiset 90+ ostohälytykset (osakekohtainen sessiotarkistus: US 23/5 + Aasia)
     alerts_sent = 0
-    if session_open:
-        for idx, (m, ev) in enumerate(evaluated):
+    for idx, (m, ev) in enumerate(evaluated):
+        if (
+            ev.signal != "OSTA"
+            or ev.score < BUY_SCORE_THRESHOLD
+            or ev.red_flags
+            or not can_send_buy_alert_today(m.ticker, ev.score, history, current_local)
+        ):
+            continue
+
+        stock_session_label, stock_session_open, stock_thin = get_stock_session_info(m.ticker, current_local)
+        if not stock_session_open:
+            continue
+
+        alert_m, alert_ev = m, ev
+        if confirm_stock_fn is not None:
+            confirmed_m = confirm_stock_fn(m.ticker)
+            if confirmed_m is None:
+                continue
+            confirmed_ev = evaluate_buy_opportunity(confirmed_m)
+            evaluated[idx] = (confirmed_m, confirmed_ev)
             if (
-                ev.signal == "OSTA"
-                and ev.score >= BUY_SCORE_THRESHOLD
-                and not ev.red_flags
-                and can_send_buy_alert_today(m.ticker, ev.score, history, current_local)
+                confirmed_ev.signal != "OSTA"
+                or confirmed_ev.score < BUY_SCORE_THRESHOLD
+                or confirmed_ev.red_flags
             ):
-                alert_m, alert_ev = m, ev
-                if confirm_stock_fn is not None:
-                    confirmed_m = confirm_stock_fn(m.ticker)
-                    if confirmed_m is None:
-                        continue
-                    confirmed_ev = evaluate_buy_opportunity(confirmed_m)
-                    evaluated[idx] = (confirmed_m, confirmed_ev)
-                    if (
-                        confirmed_ev.signal != "OSTA"
-                        or confirmed_ev.score < BUY_SCORE_THRESHOLD
-                        or confirmed_ev.red_flags
-                    ):
-                        continue
-                    alert_m, alert_ev = confirmed_m, confirmed_ev
+                continue
+            alert_m, alert_ev = confirmed_m, confirmed_ev
 
-                reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
-                liquidity_note = (
-                    "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
-                    if thin_liquidity
-                    else ""
-                )
-                missing_txt = f"\nPuuttuu: {', '.join(alert_ev.missing_fields)}" if alert_ev.missing_fields else ""
+        reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
+        liquidity_note = (
+            "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
+            if stock_thin
+            else ""
+        )
+        missing_txt = f"\nPuuttuu: {', '.join(alert_ev.missing_fields)}" if alert_ev.missing_fields else ""
 
-                alert_body = (
-                    f"OSTO 90+: {alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)\n"
-                    f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {session_label}\n"
-                    f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}"
-                )
-                send_ntfy_message(
-                    topic_url=topic_url,
-                    title=f"OSTOHÄLYTYS: {alert_m.ticker} ({alert_ev.score}/100)",
-                    body=alert_body,
-                    priority="urgent",
-                    tags=["rotating_light", "chart_with_upwards_trend"],
-                    token=token,
-                )
-                record_buy_alert_sent(alert_m.ticker, alert_ev.score, history, current_local)
-                alerts_sent += 1
+        alert_body = (
+            f"OSTO 90+: {alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)\n"
+            f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {stock_session_label}\n"
+            f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}"
+        )
+        send_ntfy_message(
+            topic_url=topic_url,
+            title=f"OSTOHÄLYTYS: {alert_m.ticker} ({alert_ev.score}/100)",
+            body=alert_body,
+            priority="urgent",
+            tags=["rotating_light", "chart_with_upwards_trend"],
+            token=token,
+        )
+        record_buy_alert_sent(alert_m.ticker, alert_ev.score, history, current_local)
+        alerts_sent += 1
 
     if alerts_sent:
         save_alert_history(history, hist_target)
@@ -1332,32 +1378,34 @@ def fetch_bulk_prices(
             print(f"⚠️  Virhe massahintahaussa (erä {i // step + 1}): {e}")
 
         if include_extended:
-            try:
-                ext_df = yf.download(
-                    chunk,
-                    period="2d",
-                    interval="15m",
-                    prepost=True,
-                    group_by="ticker",
-                    auto_adjust=False,
-                    progress=False,
-                    threads=True,
-                )
-                for sym in chunk:
-                    if sym not in prices:
-                        continue
-                    ext_series = _extract_series_from_download(ext_df, sym, "Close")
-                    if ext_series is None or len(ext_series) == 0:
-                        continue
-                    ext_price = _safe_float(ext_series.iloc[-1])
-                    if ext_price is None or ext_price <= 0:
-                        continue
-                    ref_close = prices[sym].get("reg_close") or prices[sym].get("prev_close")
-                    prices[sym]["price"] = ext_price
-                    if ref_close is not None and ref_close > 0:
-                        prices[sym]["change_pct"] = round(((ext_price - ref_close) / ref_close) * 100.0, 4)
-            except Exception as e:
-                print(f"⚠️  Virhe laajennettujen tuntien hintahaussa (erä {i // step + 1}): {e}")
+            ext_chunk = [sym for sym in chunk if "." not in sym]
+            if ext_chunk:
+                try:
+                    ext_df = yf.download(
+                        ext_chunk,
+                        period="2d",
+                        interval="15m",
+                        prepost=True,
+                        group_by="ticker",
+                        auto_adjust=False,
+                        progress=False,
+                        threads=True,
+                    )
+                    for sym in ext_chunk:
+                        if sym not in prices:
+                            continue
+                        ext_series = _extract_series_from_download(ext_df, sym, "Close")
+                        if ext_series is None or len(ext_series) == 0:
+                            continue
+                        ext_price = _safe_float(ext_series.iloc[-1])
+                        if ext_price is None or ext_price <= 0:
+                            continue
+                        ref_close = prices[sym].get("reg_close") or prices[sym].get("prev_close")
+                        prices[sym]["price"] = ext_price
+                        if ref_close is not None and ref_close > 0:
+                            prices[sym]["change_pct"] = round(((ext_price - ref_close) / ref_close) * 100.0, 4)
+                except Exception as e:
+                    print(f"⚠️  Virhe laajennettujen tuntien hintahaussa (erä {i // step + 1}): {e}")
 
         if i + step < len(clean_symbols) and sleep_seconds > 0:
             time.sleep(sleep_seconds)
@@ -1602,14 +1650,24 @@ def fetch_universe_metrics(
 
 
 def parse_universe_arg(universe_arg: str) -> tuple[bool, tuple[str, ...]]:
-    """Jäsentää --universe-parametrin (all, default tai pilkulla erotetut indeksit)."""
+    """Jäsentää --universe-parametrin (all, default, aliakset kuten asia/us tai indeksinimet)."""
     raw = (universe_arg or "all").strip().lower()
     if raw == "all":
         return True, DEFAULT_INDICES
     if raw == "default":
         return False, ()
-    parts = tuple(p.strip() for p in raw.split(",") if p.strip() in INDEX_CATALOG)
-    return bool(parts), parts
+    selected: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split(","):
+        key = token.strip()
+        if not key:
+            continue
+        expanded = INDEX_ALIASES.get(key, (key,) if key in INDEX_CATALOG else ())
+        for idx_key in expanded:
+            if idx_key not in seen:
+                seen.add(idx_key)
+                selected.append(idx_key)
+    return bool(selected), tuple(selected)
 
 
 def get_active_watchlist(
@@ -1782,9 +1840,9 @@ def main():
     parser.add_argument("--notify", "-n", action="store_true", help="Lähetä perus push-ilmoitus puhelimeen (ntfy.sh)")
     parser.add_argument("--morning", action="store_true", help="🌅 Lähetä aamulähetys — pörssi aukeaa 5min päästä")
     parser.add_argument("--evening", action="store_true", help="🌆 Lähetä iltakatsaus — päivän yhteenveto, voittajat & häviäjät, uutiset")
-    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen 23/5 sijoitusbotti (OMXH25 + Nasdaq 100 + S&P 500)")
+    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen sijoitusbotti (OMXH25 + Nasdaq 100 + S&P 500 + Aasia)")
     parser.add_argument("--evening-digest", action="store_true", help="Pakota klo 20:00 iltapörssikatsauksen lähetys automaattibotilla")
-    parser.add_argument("--universe", type=str, default="all", help="Seurantauniversumi --auto-ajolle: all, default tai omxh25,nasdaq100,sp500")
+    parser.add_argument("--universe", type=str, default="all", help="Seurantauniversumi --auto-ajolle: all, default, asia, us tai omxh25,nasdaq100,sp500,nikkei225,hsi,tw50,kospi,sti")
     parser.add_argument("--max-refresh", type=int, default=DEFAULT_MAX_REFRESH_PER_RUN, help="Välimuistista päivitettävien osakkeiden enimmäismäärä per ajo (0 = kaikki)")
     parser.add_argument("--topic-url", type=str, default=os.environ.get("NTFY_TOPIC_URL", DEFAULT_NTFY_TOPIC_URL), help="ntfy.sh topic-URL")
     parser.add_argument("--token", type=str, default=os.environ.get("NTFY_TOKEN"), help="Valinnainen ntfy Bearer-token")

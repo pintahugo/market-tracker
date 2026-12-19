@@ -30,6 +30,7 @@ from tracker import (
     format_evening_message,
     format_morning_message,
     get_active_watchlist,
+    get_stock_session_info,
     get_us_session_info,
     is_cache_entry_fresh,
     is_evening_digest_window,
@@ -920,6 +921,11 @@ class TestUniverse(unittest.TestCase):
         self.assertEqual(len(universe.OMXH25_STOCKS), 25)
         self.assertGreaterEqual(len(universe.NASDAQ100_STOCKS), 100)
         self.assertGreaterEqual(len(universe.SP500_STOCKS), 500)
+        self.assertGreaterEqual(len(universe.NIKKEI225_STOCKS), 200)
+        self.assertGreaterEqual(len(universe.HSI_STOCKS), 75)
+        self.assertGreaterEqual(len(universe.TW50_STOCKS), 45)
+        self.assertGreaterEqual(len(universe.KOSPI_STOCKS), 30)
+        self.assertGreaterEqual(len(universe.STI_STOCKS), 25)
 
         omxh_syms = {s for s, _ in universe.OMXH25_STOCKS}
         self.assertIn("LUMO.HE", omxh_syms)
@@ -928,17 +934,21 @@ class TestUniverse(unittest.TestCase):
 
         idx_stocks = universe.get_index_stocks()
         idx_syms = [s["symbol"] for s in idx_stocks]
-        self.assertGreaterEqual(len(idx_syms), 520)
+        self.assertGreaterEqual(len(idx_syms), 900)
         self.assertEqual(len(idx_syms), len(set(idx_syms)))
-        self.assertIn("INTC", idx_syms)
-        self.assertIn("BRK-B", idx_syms)
-        self.assertIn("NESTE.HE", idx_syms)
+        for expected in ("INTC", "BRK-B", "NESTE.HE", "7203.T", "0700.HK", "2330.TW", "005930.KS", "D05.SI"):
+            self.assertIn(expected, idx_syms)
 
     def test_normalize_yahoo_symbol(self):
         self.assertEqual(universe.normalize_yahoo_symbol("brk.b"), "BRK-B")
         self.assertEqual(universe.normalize_yahoo_symbol("BF.B"), "BF-B")
         self.assertEqual(universe.normalize_yahoo_symbol("neste.he"), "NESTE.HE")
         self.assertEqual(universe.normalize_yahoo_symbol("nda.fi", suffix=".HE"), "NDA-FI.HE")
+        self.assertEqual(universe.normalize_yahoo_symbol("7203.t"), "7203.T")
+        self.assertEqual(universe.normalize_yahoo_symbol("0700.hk"), "0700.HK")
+        self.assertEqual(universe.normalize_yahoo_symbol("005930.ks"), "005930.KS")
+        self.assertEqual(universe.normalize_yahoo_symbol("2330.tw"), "2330.TW")
+        self.assertEqual(universe.normalize_yahoo_symbol("d05.si"), "D05.SI")
         self.assertEqual(universe.normalize_yahoo_symbol("   "), "")
 
     def test_get_full_universe_prioritizes_defaults_and_deduplicates(self):
@@ -950,7 +960,7 @@ class TestUniverse(unittest.TestCase):
         self.assertEqual(full[0]["name"], "Oma Neste")
         self.assertEqual(syms[1], "TSM")
         self.assertEqual(len(syms), len(set(syms)))
-        self.assertGreaterEqual(len(syms), 520)
+        self.assertGreaterEqual(len(syms), 900)
 
 
 class TestFundamentalsCacheAndBulkScan(unittest.TestCase):
@@ -1068,7 +1078,148 @@ class TestFundamentalsCacheAndBulkScan(unittest.TestCase):
         self.assertEqual(parse_universe_arg("all"), (True, tracker.DEFAULT_INDICES))
         self.assertEqual(parse_universe_arg("default"), (False, ()))
         self.assertEqual(parse_universe_arg("omxh25, nasdaq100"), (True, ("omxh25", "nasdaq100")))
+        self.assertEqual(parse_universe_arg("asia"), (True, universe.ASIA_INDICES))
+        self.assertEqual(
+            parse_universe_arg("omxh25,asia,nikkei225"),
+            (True, ("omxh25",) + universe.ASIA_INDICES),
+        )
         self.assertEqual(parse_universe_arg("invalid"), (False, ()))
+
+    def test_get_stock_session_info_asian_markets(self):
+        # Tiistai 03:30 EET (UTC 01:30) = US 20:30 ET (huoltotauko), Tokio 10:30 JST, Soul 10:30 KST,
+        # Hongkong 09:30 HKT, Taipei 09:30 TST, Singapore 09:30 SGT
+        dt_asia_open = datetime(2026, 12, 8, 3, 30, tzinfo=LOCAL_TZ)
+        for sym, expected_label in (
+            ("7203.T", "Tokio pääsessio"),
+            ("005930.KS", "Soul pääsessio"),
+            ("0700.HK", "Hongkong pääsessio"),
+            ("2330.TW", "Taipei pääsessio"),
+            ("D05.SI", "Singapore pääsessio"),
+        ):
+            lbl, is_open, thin = get_stock_session_info(sym, dt_asia_open)
+            self.assertIn(expected_label, lbl)
+            self.assertTrue(is_open)
+            self.assertFalse(thin)
+
+        # US-osake samaan aikaan huoltotauolla
+        us_lbl, us_open, _ = get_stock_session_info("MSFT", dt_asia_open)
+        self.assertIn("Huoltotauko", us_lbl)
+        self.assertFalse(us_open)
+
+        # Maanantai 02:30 EET (UTC 00:30) = Sunnuntai 19:30 ET, mutta Maanantai 09:30 JST (Tokio auki!)
+        dt_mon_tokyo = datetime(2026, 12, 7, 2, 30, tzinfo=LOCAL_TZ)
+        lbl_t, open_t, thin_t = get_stock_session_info("7203.T", dt_mon_tokyo)
+        self.assertIn("Tokio pääsessio", lbl_t)
+        self.assertTrue(open_t)
+        self.assertFalse(thin_t)
+
+        # Tiistai 19:00 EET = Aasia kiinni
+        dt_asia_closed = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+        for sym in ("7203.T", "005930.KS", "0700.HK", "2330.TW", "D05.SI"):
+            _, is_open, _ = get_stock_session_info(sym, dt_asia_closed)
+            self.assertFalse(is_open)
+
+        # Lauantai = Aasia viikonloppu
+        dt_sat = datetime(2026, 12, 5, 6, 0, tzinfo=LOCAL_TZ)
+        lbl_sat, open_sat, _ = get_stock_session_info("7203.T", dt_sat)
+        self.assertIn("viikonloppu", lbl_sat)
+        self.assertFalse(open_sat)
+
+    def test_run_automatic_bot_fires_asian_stock_during_us_maintenance(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            toyota = StockMetrics(
+                ticker="7203.T",
+                name="Toyota",
+                price=2800.0,
+                change_pct=1.2,
+                pe_current=9.0,
+                pe_forward=10.0,
+                pe_hist_avg=13.0,
+                roic_pct=22.0,
+                ev_to_gross_profit=5.0,
+                net_debt_to_ebitda=0.5,
+                fcf_positive=True,
+                pct_below_52w_high=-12.0,
+                above_sma200=True,
+            )
+            msft = StockMetrics(
+                ticker="MSFT",
+                name="Microsoft",
+                price=450.0,
+                change_pct=0.5,
+                pe_current=11.0,
+                pe_forward=12.0,
+                pe_hist_avg=16.0,
+                roic_pct=25.0,
+                ev_to_gross_profit=6.0,
+                net_debt_to_ebitda=0.4,
+                fcf_positive=True,
+                pct_below_52w_high=-15.0,
+                above_sma200=True,
+            )
+            # 03:30 EET = US huoltotauko, Tokio auki
+            dt_maint = datetime(2026, 12, 8, 3, 30, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[toyota, msft],
+                    now_local=dt_maint,
+                    history_path=hist_path,
+                )
+                mock_send.assert_called_once()
+                kwargs = mock_send.call_args.kwargs
+                self.assertIn("7203.T", kwargs["title"])
+                self.assertIn("Tokio pääsessio", kwargs["body"])
+                self.assertNotIn("Ohut likviditeetti", kwargs["body"])
+
+            # 19:00 EET = Tokio kiinni -> ei hälytystä 7203.T:lle
+            hist_path2 = Path(tmpdir) / "alert_history2.json"
+            dt_evening = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[toyota],
+                    now_local=dt_evening,
+                    history_path=hist_path2,
+                )
+                mock_send.assert_not_called()
+
+    def test_fetch_bulk_prices_extended_only_fetches_us_symbols(self):
+        idx = pd.date_range("2026-12-15", periods=2, freq="D")
+        cols = pd.MultiIndex.from_product([["MSFT", "7203.T", "0700.HK"], ["Close"]])
+        daily_df = pd.DataFrame(
+            [[400.0, 2700.0, 500.0], [404.0, 2754.0, 510.0]], index=idx, columns=cols
+        )
+        ext_df = pd.DataFrame({"Close": [408.0, 410.0]}, index=idx)
+
+        calls = []
+
+        def fake_download(symbols, **kwargs):
+            calls.append((list(symbols), kwargs.get("prepost", False)))
+            return ext_df if kwargs.get("prepost") else daily_df
+
+        with patch("yfinance.download", side_effect=fake_download):
+            prices = tracker.fetch_bulk_prices(
+                ["MSFT", "7203.T", "0700.HK"],
+                include_extended=True,
+                chunk_size=50,
+                sleep_seconds=0.0,
+            )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], (["MSFT", "7203.T", "0700.HK"], False))
+        self.assertEqual(calls[1], (["MSFT"], True))
+        self.assertEqual(prices["MSFT"]["price"], 410.0)
+        self.assertEqual(prices["7203.T"]["price"], 2754.0)
+        self.assertEqual(prices["0700.HK"]["price"], 510.0)
+
+        # Pelkät ei-US-osakkeet -> prepost=True-kutsua ei tehdä lainkaan
+        calls.clear()
+        with patch("yfinance.download", side_effect=fake_download):
+            tracker.fetch_bulk_prices(["7203.T", "0700.HK"], include_extended=True, sleep_seconds=0.0)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0][1])
 
     def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
         with tempfile.TemporaryDirectory() as tmpdir:
