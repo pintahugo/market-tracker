@@ -565,7 +565,7 @@ class TestAlertHistoryAndBot(unittest.TestCase):
                 self.assertTrue(any("INTC" in t for t in titles))
                 self.assertTrue(any("MSFT" in t for t in titles))
                 first_body = mock_send.call_args_list[0].kwargs["body"]
-                self.assertIn("Ohut likviditeetti", first_body)
+                self.assertIn("ohut likviditeetti", first_body.lower())
                 self.assertIn("data 100 %", first_body)
 
                 # Toinen ajo samana päivänä ei saa lähettää samoja hälytyksiä uudelleen
@@ -1890,6 +1890,88 @@ class TestPaperTradingAndExitWarnings(unittest.TestCase):
                     paper_trades_path=paper_path,
                 )
                 self.assertEqual(mock_send.call_count, 2)
+
+    def test_all_automatic_ntfy_messages_stay_within_4_lines(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            hist_path = base / "alert_history.json"
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+
+            # Alustetaan aktiivinen heikentynyt paper-kauppa (useita exit-syitä samaan aikaan)
+            store = load_paper_trades(paper_path)
+            record_paper_trade(
+                store,
+                ticker="DROP",
+                name="Drop Corp",
+                score=94,
+                entry_price=100.0,
+                spy_entry_price=500.0,
+                report_filename="2026-12-01-DROP.md",
+                currency="USD",
+                now_local=datetime(2026, 12, 1, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            save_paper_trades(store, paper_path)
+
+            buy_stock = StockMetrics(
+                ticker="BUY90",
+                name="Buy Corp",
+                price=100.0,
+                change_pct=1.0,
+                pe_current=11.0,
+                pe_forward=12.0,
+                pe_hist_avg=None,  # puuttuva kenttä ei saa lisätä ylimääräistä riviä ntfy-viestiin
+                roic_pct=25.0,
+                ev_to_gross_profit=6.0,
+                net_debt_to_ebitda=0.4,
+                fcf_positive=True,
+                pct_below_52w_high=-15.0,
+                above_sma200=True,
+                currency="USD",
+            )
+            drop_stock = StockMetrics(
+                ticker="DROP",
+                name="Drop Corp",
+                price=75.0,
+                change_pct=-5.0,
+                pe_current=30.0,
+                pe_forward=28.0,
+                pe_hist_avg=18.0,
+                roic_pct=4.0,
+                ev_to_gross_profit=22.0,
+                net_debt_to_ebitda=4.5,
+                fcf_positive=False,
+                pct_below_52w_high=-50.0,
+                above_sma200=False,
+                currency="USD",
+            )
+            extra_stocks = [
+                StockMetrics(ticker=f"EXT{i}", name=f"Extra {i}", price=50.0 + i, change_pct=0.5, pe_forward=18.0, roe_pct=15.0, fcf_positive=True)
+                for i in range(4)
+            ]
+
+            # 04:00 EET (ohut likviditeetti) -> 90+ ostohälytys + exit-varoitus + pakotettu iltakatsaus
+            dt_4am = datetime(2026, 12, 8, 4, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[buy_stock, drop_stock] + extra_stocks,
+                    force_evening_digest=True,
+                    now_local=dt_4am,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                )
+
+            self.assertEqual(mock_send.call_count, 3)
+            for call in mock_send.call_args_list:
+                body = call.kwargs["body"]
+                lines = body.splitlines()
+                self.assertLessEqual(len(lines), 4, f"Too many lines in {call.kwargs['title']}:\n{body}")
+                self.assertTrue(call.kwargs["click_url"].startswith("https://github.com/"))
+                for forbidden in ("## Markkinaympäristö", "tarkistuslista", "Google News", "Osumaprosentti", "Puuttuu:"):
+                    self.assertNotIn(forbidden, body)
 
     def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
         with tempfile.TemporaryDirectory() as tmpdir:

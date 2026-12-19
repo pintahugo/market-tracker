@@ -1696,28 +1696,25 @@ def run_automatic_bot(
     alerts_sent = 0
     for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
         reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
-        liquidity_note = (
-            "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
-            if stock_thin
-            else ""
-        )
-        missing_txt = f"\nPuuttuu: {', '.join(alert_ev.missing_fields)}" if alert_ev.missing_fields else ""
+        session_txt = stock_session_label
+        if stock_thin and "ohut likviditeetti" not in stock_session_label.lower():
+            session_txt += " | Ohut likviditeetti"
 
         rpath = written_reports.get(alert_m.ticker.strip().upper())
         report_url: Optional[str] = None
-        report_line = ""
+        alert_lines = [
+            f"{alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)",
+            f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {session_txt}",
+            f"Syyt: {reasons_txt}",
+        ]
         if rpath is not None:
             if published:
                 report_url = build_report_url(rpath.name, repo=report_repo, branch=report_branch)
-                report_line = f"\n📄 Raportti: {report_url}"
+                alert_lines.append(f"📄 Raportti: {report_url}")
             else:
-                report_line = f"\n📄 Paikallinen raportti: reports/{rpath.name}"
+                alert_lines.append(f"📄 Paikallinen raportti: reports/{rpath.name}")
 
-        alert_body = (
-            f"OSTO 90+: {alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)\n"
-            f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {stock_session_label}\n"
-            f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}{report_line}"
-        )
+        alert_body = "\n".join(alert_lines)
         send_ntfy_message(
             topic_url=topic_url,
             title=f"OSTOHÄLYTYS: {alert_m.ticker} ({alert_ev.score}/100)",
@@ -1820,19 +1817,18 @@ def run_automatic_bot(
                 ret_pct = trade.get("return_pct")
                 ret_txt = f"{ret_pct:+.2f} %" if ret_pct is not None else "N/A"
                 report_url = None
-                report_line = ""
+                warn_lines = [
+                    f"{cand_m.name} ({sym_u}) — {cand_ev.score}/100 p | {cand_m.price:.2f} ({ret_txt})",
+                    f"Syyt: {' | '.join(reasons)}",
+                ]
                 if rpath is not None:
                     if exit_published:
                         report_url = build_report_url(rpath.name, repo=report_repo, branch=report_branch)
-                        report_line = f"\n📄 Päivitetty raportti: {report_url}"
+                        warn_lines.append(f"📄 Raportti: {report_url}")
                     else:
-                        report_line = f"\n📄 Paikallinen raportti: reports/{rpath.name}"
+                        warn_lines.append(f"📄 Paikallinen raportti: reports/{rpath.name}")
 
-                warn_body = (
-                    f"Luopumistarkistus: {cand_m.name} ({sym_u})\n"
-                    f"Hinta: {cand_m.price:.2f} (tuotto hälytyksestä: {ret_txt}) | Pisteet: {cand_ev.score}/100\n"
-                    f"Syyt:\n- " + "\n- ".join(reasons) + report_line
-                )
+                warn_body = "\n".join(warn_lines)
                 send_ntfy_message(
                     topic_url=topic_url,
                     title=f"VAROITUS / LUOPUMISTARKISTUS: {sym_u}",
@@ -1871,15 +1867,18 @@ def run_automatic_bot(
                 )
 
         top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
-        lines = [f"Iltakatsaus 20:00 ({session_label}, {len(evaluated)} osaketta):"]
+        lines = [f"Iltakatsaus ({session_label}, {len(evaluated)} osaketta)"]
         if not top_sorted:
             lines.append("Ei seurattavia osakkeita.")
         else:
-            for m, ev in top_sorted[:5]:
-                lines.append(
-                    f"- {m.ticker}: {ev.signal} ({ev.score}/100 p, data {ev.data_coverage_pct:.0f} %) | "
-                    f"{m.price:.2f} ({m.change_pct:+.2f} %)"
-                )
+            top1_m, top1_ev = top_sorted[0]
+            lines.append(
+                f"- {top1_m.ticker}: {top1_ev.signal} ({top1_ev.score}/100) | "
+                f"{top1_m.price:.2f} ({top1_m.change_pct:+.1f} %)"
+            )
+            if len(top_sorted) >= 2:
+                runners = ", ".join(f"{m.ticker} {ev.score}/100" for m, ev in top_sorted[1:4])
+                lines.append(f"Kärki: {runners}")
         if paper_summary_url:
             lines.append(f"📈 Paper trading: {paper_summary_url}")
 
