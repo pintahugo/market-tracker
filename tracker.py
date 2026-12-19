@@ -22,7 +22,7 @@ import requests
 BUY_SCORE_THRESHOLD = 90
 WATCH_SCORE_THRESHOLD = 70
 MIN_COVERAGE_FOR_BUY = 75.0
-EXCLUDED_TICKERS = {"INTC"}
+EXCLUDED_TICKERS: set[str] = set()
 
 LOCAL_TZ = ZoneInfo("Europe/Helsinki")
 US_ET_TZ = ZoneInfo("America/New_York")
@@ -46,6 +46,8 @@ class StockMetrics:
     fcf_positive: Optional[bool] = None
     pct_below_52w_high: Optional[float] = None  # Esim. -15.0 = 15 % alle 52v huipun
     above_sma200: Optional[bool] = None
+    roic_pct: Optional[float] = None
+    ev_to_gross_profit: Optional[float] = None
 
 
 @dataclass
@@ -172,7 +174,72 @@ def _safe_float(val) -> Optional[float]:
     return num if math.isfinite(num) else None
 
 
-# --- 1. SEURANTALISTAN SUODATUS (INTEL POIS) ---
+def _latest_statement_value(df, row_names: Iterable[str]) -> Optional[float]:
+    """Hakee tuoreimman sarakkeen ensimmäisen kelvollisen arvon yfinance-tilinpäätöstaulukosta."""
+    if df is None or getattr(df, "empty", True) or len(df.columns) == 0:
+        return None
+    latest_col = df.columns[0]
+    for name in row_names:
+        if name in df.index:
+            val = _safe_float(df.loc[name, latest_col])
+            if val is not None:
+                return val
+    return None
+
+
+def compute_roic_pct(
+    ebit: Optional[float],
+    tax_rate: Optional[float],
+    equity: Optional[float],
+    total_debt: Optional[float],
+    cash: Optional[float],
+) -> Optional[float]:
+    """
+    Laskee sijoitetun pääoman tuoton (%):
+    ROIC = (EBIT * (1 - veroaste)) / (oma pääoma + korollinen velka - kassa) * 100.
+    """
+    ebit_val = _safe_float(ebit)
+    tax_val = _safe_float(tax_rate)
+    equity_val = _safe_float(equity)
+    debt_val = _safe_float(total_debt)
+    cash_val = _safe_float(cash)
+    if None in (ebit_val, tax_val, equity_val, debt_val, cash_val):
+        return None
+
+    eff_tax = max(0.0, min(0.50, tax_val))
+    nopat = ebit_val * (1.0 - eff_tax)
+    invested_capital = equity_val + debt_val - cash_val
+    if invested_capital <= 0:
+        return None
+    return round((nopat / invested_capital) * 100.0, 2)
+
+
+def compute_ev_to_gross_profit(
+    market_cap: Optional[float],
+    total_debt: Optional[float],
+    cash: Optional[float],
+    gross_profit: Optional[float],
+) -> Optional[float]:
+    """
+    Laskee arvostuskertoimen EV/GP:
+    EV/GP = (markkina-arvo + korollinen velka - kassa) / bruttokate.
+    """
+    mcap_val = _safe_float(market_cap)
+    debt_val = _safe_float(total_debt)
+    cash_val = _safe_float(cash)
+    gp_val = _safe_float(gross_profit)
+    if None in (mcap_val, debt_val, cash_val, gp_val):
+        return None
+    if mcap_val <= 0 or gp_val <= 0:
+        return None
+
+    ev = mcap_val + debt_val - cash_val
+    if ev < 0:
+        return None
+    return round(ev / gp_val, 2)
+
+
+# --- 1. SEURANTALISTAN SUODATUS ---
 def filter_watchlist(tickers: Iterable[str]) -> list[str]:
     return [
         t.strip().upper()
@@ -212,23 +279,23 @@ def evaluate_buy_opportunity(m: StockMetrics) -> BuyEvaluation:
     red_flags: list[str] = []
     missing: list[str] = []
 
-    # 1. Tuleva P/E (paino 15 p)
-    w = 15.0
+    # 1. Tuleva P/E (paino 12 p)
+    w = 12.0
     if m.pe_forward is not None and m.pe_forward > 0:
         available_max += w
         if m.pe_forward <= 14:
-            earned += 15.0
+            earned += 12.0
             reasons.append(f"Tuleva P/E {m.pe_forward:.1f}")
         elif m.pe_forward <= 20:
-            earned += 8.0
+            earned += 6.0
             reasons.append(f"Kohtuullinen tuleva P/E {m.pe_forward:.1f}")
         else:
             red_flags.append(f"Korkea tuleva P/E {m.pe_forward:.1f}")
     else:
         missing.append("Tuleva P/E")
 
-    # 2. Nykyinen P/E vs. historiallinen keskiarvo (paino 15 p)
-    w = 15.0
+    # 2. Nykyinen P/E vs. historiallinen keskiarvo (paino 12 p)
+    w = 12.0
     if (
         m.pe_current is not None
         and m.pe_hist_avg is not None
@@ -238,75 +305,100 @@ def evaluate_buy_opportunity(m: StockMetrics) -> BuyEvaluation:
         available_max += w
         ratio = m.pe_current / m.pe_hist_avg
         if ratio <= 0.80:
-            earned += 15.0
+            earned += 12.0
             reasons.append(f"P/E {m.pe_current:.1f} vs. hist. {m.pe_hist_avg:.1f}")
         elif ratio <= 0.92:
-            earned += 8.0
+            earned += 6.0
             reasons.append(f"Alle hist. P/E:n ({m.pe_hist_avg:.1f})")
         elif ratio >= 1.25:
             red_flags.append(f"Kallis vs. historia ({m.pe_current:.1f} vs. {m.pe_hist_avg:.1f})")
     else:
         missing.append("Hist. P/E")
 
-    # 3. Oman pääoman tuotto ROE (paino 18 p)
-    w = 18.0
-    if m.roe_pct is not None:
+    # 3. EV/GP — Enterprise Value / Gross Profit (paino 12 p)
+    w = 12.0
+    if m.ev_to_gross_profit is not None and m.ev_to_gross_profit > 0:
         available_max += w
-        if m.roe_pct >= 18:
+        if m.ev_to_gross_profit <= 8.0:
+            earned += 12.0
+            reasons.append(f"Edullinen EV/GP {m.ev_to_gross_profit:.1f}x")
+        elif m.ev_to_gross_profit <= 15.0:
+            earned += 6.0
+            reasons.append(f"Kohtuullinen EV/GP {m.ev_to_gross_profit:.1f}x")
+        else:
+            red_flags.append(f"Korkea EV/GP {m.ev_to_gross_profit:.1f}x")
+    else:
+        missing.append("EV/GP")
+
+    # 4. Pääoman tuotto: ROIC ensisijainen, ROE kevyt fallback (paino 18 p)
+    w = 18.0
+    if m.roic_pct is not None:
+        available_max += w
+        if m.roic_pct >= 15.0:
             earned += 18.0
-            reasons.append(f"Vahva ROE {m.roe_pct:.1f} %")
-        elif m.roe_pct >= 12:
+            reasons.append(f"Vahva ROIC {m.roic_pct:.1f} %")
+        elif m.roic_pct >= 10.0:
             earned += 10.0
-            reasons.append(f"Hyvä ROE {m.roe_pct:.1f} %")
+            reasons.append(f"Hyvä ROIC {m.roic_pct:.1f} %")
+        else:
+            red_flags.append(f"Heikko ROIC {m.roic_pct:.1f} %")
+    elif m.roe_pct is not None:
+        available_max += w
+        if m.roe_pct >= 18.0:
+            earned += 18.0
+            reasons.append(f"Vahva ROE {m.roe_pct:.1f} % (fallback)")
+        elif m.roe_pct >= 12.0:
+            earned += 10.0
+            reasons.append(f"Hyvä ROE {m.roe_pct:.1f} % (fallback)")
         else:
             red_flags.append(f"Heikko ROE {m.roe_pct:.1f} %")
     else:
-        missing.append("ROE")
+        missing.append("ROIC/ROE")
 
-    # 4. Vapaa kassavirta (paino 17 p)
-    w = 17.0
+    # 5. Vapaa kassavirta (paino 15 p)
+    w = 15.0
     if m.fcf_positive is not None:
         available_max += w
         if m.fcf_positive:
-            earned += 17.0
+            earned += 15.0
             reasons.append("Positiivinen FCF")
         else:
             red_flags.append("Negatiivinen FCF")
     else:
         missing.append("Vapaa kassavirta")
 
-    # 5. Velkaantuneisuus Net Debt / EBITDA (paino 15 p)
-    w = 15.0
+    # 6. Velkaantuneisuus Net Debt / EBITDA (paino 13 p)
+    w = 13.0
     if m.net_debt_to_ebitda is not None:
         available_max += w
         if m.net_debt_to_ebitda <= 1.5:
-            earned += 15.0
+            earned += 13.0
             reasons.append(f"Net Debt/EBITDA {m.net_debt_to_ebitda:.1f}x")
         elif m.net_debt_to_ebitda <= 3.0:
-            earned += 7.0
+            earned += 6.0
         else:
             red_flags.append(f"Korkea velka ({m.net_debt_to_ebitda:.1f}x)")
     else:
         missing.append("Velka/EBITDA")
 
-    # 6. SMA200-trendi (paino 10 p)
-    w = 10.0
+    # 7. SMA200-trendi (paino 9 p)
+    w = 9.0
     if m.above_sma200 is not None:
         available_max += w
         if m.above_sma200:
-            earned += 10.0
+            earned += 9.0
             reasons.append("Yli SMA200")
         else:
             red_flags.append("Alle SMA200")
     else:
         missing.append("SMA200")
 
-    # 7. Etäisyys 52v huipusta (paino 10 p)
-    w = 10.0
+    # 8. Etäisyys 52v huipusta (paino 9 p)
+    w = 9.0
     if m.pct_below_52w_high is not None:
         available_max += w
         if -30.0 <= m.pct_below_52w_high <= -8.0 and m.above_sma200 is not False:
-            earned += 10.0
+            earned += 9.0
             reasons.append(f"{abs(m.pct_below_52w_high):.1f} % 52v huipusta")
         elif m.pct_below_52w_high < -45.0:
             red_flags.append(f"Syvä lasku ({m.pct_below_52w_high:.1f} %)")
@@ -365,6 +457,8 @@ def stock_to_metrics(item: dict, static: Optional[dict] = None) -> StockMetrics:
         fcf_positive=item.get("fcf_positive"),
         pct_below_52w_high=_safe_float(item.get("pct_below_52w_high")),
         above_sma200=item.get("above_sma200"),
+        roic_pct=_safe_float(item.get("roic_pct")),
+        ev_to_gross_profit=_safe_float(item.get("ev_to_gross_profit")),
     )
 
 
@@ -485,6 +579,52 @@ def fetch_stock_data(symbol):
     if total_debt is not None and total_cash is not None and ebitda is not None and ebitda > 0:
         net_debt_to_ebitda = round((total_debt - total_cash) / ebitda, 2)
 
+    # Tilinpäätösrivit ROIC- ja EV/GP-laskentaan (kevyt virheensieto -> fallback ROE / None)
+    inc = None
+    bs = None
+    try:
+        inc = ticker.income_stmt
+    except Exception:
+        inc = None
+    try:
+        bs = ticker.balance_sheet
+    except Exception:
+        bs = None
+
+    ebit = _latest_statement_value(inc, ("EBIT", "Operating Income"))
+    tax_rate = _latest_statement_value(inc, ("Tax Rate For Calcs",))
+    if tax_rate is None:
+        tax_prov = _latest_statement_value(inc, ("Tax Provision",))
+        pretax = _latest_statement_value(inc, ("Pretax Income",))
+        if tax_prov is not None and pretax is not None and pretax > 0:
+            tax_rate = tax_prov / pretax
+
+    bs_equity = _latest_statement_value(
+        bs, ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
+    )
+    bs_debt = _latest_statement_value(
+        bs, ("Total Debt", "Long Term Debt And Capital Lease Obligation", "Long Term Debt")
+    )
+    bs_cash = _latest_statement_value(
+        bs, ("Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents")
+    )
+    roic_pct = compute_roic_pct(ebit, tax_rate, bs_equity, bs_debt, bs_cash)
+
+    # EV/GP lasketaan vain kun kaupankäynti- ja raportointivaluutta täsmäävät
+    trading_currency = str(info.get("currency") or "").upper()
+    financial_currency = str(info.get("financialCurrency") or "").upper()
+    same_currency = not trading_currency or not financial_currency or trading_currency == financial_currency
+    gross_profit = _safe_float(info.get("grossProfits"))
+    if gross_profit is None:
+        gross_profit = _latest_statement_value(inc, ("Gross Profit",))
+    ev_debt = total_debt if total_debt is not None else bs_debt
+    ev_cash = total_cash if total_cash is not None else bs_cash
+    ev_to_gross_profit = (
+        compute_ev_to_gross_profit(info.get("marketCap"), ev_debt, ev_cash, gross_profit)
+        if same_currency
+        else None
+    )
+
     fcf = _safe_float(info.get("freeCashflow"))
     fcf_positive = (fcf > 0) if fcf is not None else None
 
@@ -518,6 +658,8 @@ def fetch_stock_data(symbol):
         "forward_pe": _safe_float(info.get("forwardPE")),
         "pe_hist_avg": _safe_float(info.get("pe_hist_avg")),
         "roe_pct": roe_pct,
+        "roic_pct": roic_pct,
+        "ev_to_gross_profit": ev_to_gross_profit,
         "net_debt_to_ebitda": net_debt_to_ebitda,
         "fcf_positive": fcf_positive,
         "pct_below_52w_high": pct_below_52w_high,
@@ -694,6 +836,8 @@ def print_detail_view(symbol):
     target_str = format_target_price(data.get("target_price"), data.get("price"), curr)
 
     roe_str = f"{data['roe_pct']:.1f} %" if data.get("roe_pct") is not None else "N/A"
+    roic_str = f"{data['roic_pct']:.1f} %" if data.get("roic_pct") is not None else "N/A"
+    evgp_str = f"{data['ev_to_gross_profit']:.1f}x" if data.get("ev_to_gross_profit") is not None else "N/A"
     nd_str = f"{data['net_debt_to_ebitda']:.1f}x" if data.get("net_debt_to_ebitda") is not None else "N/A"
     fcf_str = "Positiivinen" if data.get("fcf_positive") is True else ("Negatiivinen" if data.get("fcf_positive") is False else "N/A")
     sma_str = "Yli SMA200" if data.get("above_sma200") is True else ("Alle SMA200" if data.get("above_sma200") is False else "N/A")
@@ -715,9 +859,8 @@ Markkina-arvo: {format_market_cap(data['market_cap'], curr)}
 • Analyytikkojen tavoitehinta: {target_str}
 
 [bold cyan]Arvostus- ja laatumittarit:[/bold cyan]
-• P/E (toteutunut TTM): {format_pe(data['trailing_pe'])}
-• Forward P/E (ennustettu): {format_pe(data['forward_pe'])}
-• ROE: {roe_str}  |  Net Debt / EBITDA: {nd_str}  |  FCF: {fcf_str}
+• P/E (toteutunut TTM): {format_pe(data['trailing_pe'])}  |  Forward P/E: {format_pe(data['forward_pe'])}  |  EV/GP: {evgp_str}
+• ROIC: {roic_str}  |  ROE: {roe_str}  |  Net Debt / EBITDA: {nd_str}  |  FCF: {fcf_str}
 • SMA200-trendi: {sma_str}  |  Etäisyys 52v huipusta: {hi_str}
 • Osinkotuotto: {format_dividend(data['dividend_yield'])}
 • 52 viikon vaihteluväli: {format_currency(data['fifty_two_low'], curr)} - {format_currency(data['fifty_two_high'], curr)}
@@ -924,9 +1067,9 @@ def run_automatic_bot(
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
-    1) Suodattaa Intelin (INTC) pois.
+    1) Suodattaa seurantalistan EXCLUDED_TICKERS-asetuksen mukaisesti.
     2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
-       aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
+       ilman punaisia lippuja aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
     3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
        (enintään kerran päivässä, paitsi force_evening_digest=True).
     """
@@ -945,7 +1088,12 @@ def run_automatic_bot(
     alerts_sent = 0
     if session_open:
         for m, ev in evaluated:
-            if ev.signal == "OSTA" and can_send_buy_alert_today(m.ticker, ev.score, history, current_local):
+            if (
+                ev.signal == "OSTA"
+                and ev.score >= BUY_SCORE_THRESHOLD
+                and not ev.red_flags
+                and can_send_buy_alert_today(m.ticker, ev.score, history, current_local)
+            ):
                 reasons_txt = " | ".join(ev.reasons) if ev.reasons else "Vahvat perustekijät"
                 liquidity_note = (
                     "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."

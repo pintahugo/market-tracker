@@ -8,6 +8,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
+import pandas as pd
+
 import tracker
 from tracker import (
     EVENING_DIGEST_HISTORY_KEY,
@@ -16,6 +18,8 @@ from tracker import (
     StockMetrics,
     can_send_buy_alert_today,
     can_send_evening_digest_today,
+    compute_ev_to_gross_profit,
+    compute_roic_pct,
     evaluate_buy_opportunity,
     fetch_watchlist_metrics,
     filter_watchlist,
@@ -34,6 +38,108 @@ from tracker import (
 )
 
 
+class TestRoicAndEvGp(unittest.TestCase):
+    def test_compute_roic_pct_standard_formula(self):
+        # EBIT=200, tax=0.25 -> NOPAT=150; IC=600+400-200=800 -> ROIC=18.75 %
+        self.assertEqual(compute_roic_pct(200.0, 0.25, 600.0, 400.0, 200.0), 18.75)
+
+    def test_compute_roic_pct_clamps_tax_and_handles_edge_cases(self):
+        # Veroaste rajataan [0.0, 0.50]
+        self.assertEqual(compute_roic_pct(100.0, -0.2, 500.0, 0.0, 0.0), 20.0)
+        self.assertEqual(compute_roic_pct(100.0, 0.8, 500.0, 0.0, 0.0), 10.0)
+        # Negatiivinen tai nolla sijoitettu pääoma -> None
+        self.assertIsNone(compute_roic_pct(100.0, 0.2, 100.0, 50.0, 200.0))
+        self.assertIsNone(compute_roic_pct(100.0, 0.2, 100.0, 0.0, 100.0))
+        # Puuttuva rivi -> None
+        self.assertIsNone(compute_roic_pct(None, 0.2, 500.0, 100.0, 50.0))
+        self.assertIsNone(compute_roic_pct(100.0, None, 500.0, 100.0, 50.0))
+
+    def test_compute_ev_to_gross_profit_standard_and_edge_cases(self):
+        # EV = 1000 + 300 - 100 = 1200; GP = 200 -> 6.0x
+        self.assertEqual(compute_ev_to_gross_profit(1000.0, 300.0, 100.0, 200.0), 6.0)
+        # Virheelliset / puuttuvat arvot -> None
+        self.assertIsNone(compute_ev_to_gross_profit(1000.0, 100.0, 50.0, 0.0))
+        self.assertIsNone(compute_ev_to_gross_profit(1000.0, 100.0, 50.0, -10.0))
+        self.assertIsNone(compute_ev_to_gross_profit(0.0, 100.0, 50.0, 200.0))
+        self.assertIsNone(compute_ev_to_gross_profit(100.0, 0.0, 500.0, 200.0))
+        self.assertIsNone(compute_ev_to_gross_profit(1000.0, None, 50.0, 200.0))
+
+    def test_fetch_stock_data_computes_roic_and_ev_gp_same_currency(self):
+        fake_ticker = MagicMock()
+        fake_ticker.info = {
+            "symbol": "TEST",
+            "shortName": "Test Corp",
+            "currency": "USD",
+            "financialCurrency": "USD",
+            "marketState": "REGULAR",
+            "currentPrice": 100.0,
+            "regularMarketPreviousClose": 98.0,
+            "marketCap": 1000.0,
+            "totalDebt": 300.0,
+            "totalCash": 100.0,
+            "ebitda": 200.0,
+            "grossProfits": 200.0,
+            "freeCashflow": 120.0,
+            "returnOnEquity": 0.20,
+            "forwardPE": 12.0,
+            "fiftyTwoWeekHigh": 120.0,
+            "twoHundredDayAverage": 95.0,
+        }
+        fake_ticker.income_stmt = pd.DataFrame(
+            {"2025-12-31": [200.0, 40.0, 200.0]},
+            index=["EBIT", "Tax Provision", "Pretax Income"],
+        )
+        fake_ticker.balance_sheet = pd.DataFrame(
+            {"2025-12-31": [600.0, 300.0, 100.0]},
+            index=[
+                "Stockholders Equity",
+                "Total Debt",
+                "Cash Cash Equivalents And Short Term Investments",
+            ],
+        )
+        with patch("yfinance.Ticker", return_value=fake_ticker):
+            data = tracker.fetch_stock_data("TEST")
+
+        # NOPAT = 200 * (1 - 40/200) = 160; IC = 600 + 300 - 100 = 800 -> ROIC = 20.0 %
+        self.assertEqual(data["roic_pct"], 20.0)
+        # EV/GP = (1000 + 300 - 100) / 200 = 6.0x
+        self.assertEqual(data["ev_to_gross_profit"], 6.0)
+
+    def test_fetch_stock_data_skips_ev_gp_when_currencies_mismatch(self):
+        fake_ticker = MagicMock()
+        fake_ticker.info = {
+            "symbol": "ADR",
+            "shortName": "ADR Corp",
+            "currency": "USD",
+            "financialCurrency": "TWD",
+            "marketState": "REGULAR",
+            "currentPrice": 200.0,
+            "regularMarketPreviousClose": 198.0,
+            "marketCap": 1_000_000.0,
+            "totalDebt": 300_000.0,
+            "totalCash": 100_000.0,
+            "grossProfits": 200_000.0,
+        }
+        fake_ticker.income_stmt = pd.DataFrame(
+            {"2025-12-31": [500.0, 0.20]},
+            index=["EBIT", "Tax Rate For Calcs"],
+        )
+        fake_ticker.balance_sheet = pd.DataFrame(
+            {"2025-12-31": [1_800.0, 300.0, 100.0]},
+            index=[
+                "Stockholders Equity",
+                "Total Debt",
+                "Cash Cash Equivalents And Short Term Investments",
+            ],
+        )
+        with patch("yfinance.Ticker", return_value=fake_ticker):
+            data = tracker.fetch_stock_data("ADR")
+
+        # ROIC lasketaan raportointivaluutassa (valuutta supistuu pois), EV/GP ohitetaan
+        self.assertEqual(data["roic_pct"], 20.0)
+        self.assertIsNone(data["ev_to_gross_profit"])
+
+
 class TestEvaluateBuyOpportunity(unittest.TestCase):
     def test_all_metrics_strong_gives_buy_and_100_coverage(self):
         m = StockMetrics(
@@ -45,6 +151,8 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
             pe_forward=10.5,
             pe_hist_avg=16.0,
             roe_pct=22.0,
+            roic_pct=25.0,
+            ev_to_gross_profit=6.5,
             net_debt_to_ebitda=0.8,
             fcf_positive=True,
             pct_below_52w_high=-15.0,
@@ -59,6 +167,7 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.missing_fields, [])
 
     def test_missing_metric_uses_relative_scoring_without_penalizing_good_stock(self):
+        # Hist. P/E puuttuu (12 p) -> saatavilla 88 %, pisteet (6+12+18+15+13+9+9)/88 = 82/88 = 93
         m = StockMetrics(
             ticker="MSFT",
             name="Microsoft",
@@ -68,18 +177,83 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
             pe_forward=18.9,
             pe_hist_avg=None,
             roe_pct=34.2,
+            roic_pct=28.0,
+            ev_to_gross_profit=7.5,
             net_debt_to_ebitda=0.34,
             fcf_positive=True,
             pct_below_52w_high=-18.0,
             above_sma200=True,
         )
         ev = evaluate_buy_opportunity(m)
-        self.assertEqual(ev.data_coverage_pct, 85.0)
-        self.assertEqual(ev.score, 92)
+        self.assertEqual(ev.data_coverage_pct, 88.0)
+        self.assertEqual(ev.score, 93)
         self.assertEqual(ev.signal, "OSTA")
         self.assertIn("Hist. P/E", ev.missing_fields)
 
+    def test_roic_takes_precedence_and_roe_acts_as_fallback(self):
+        # Vahva ROIC voittaa heikon ROE:n
+        m_roic = StockMetrics(
+            ticker="ROIC",
+            name="ROIC Oyj",
+            price=50.0,
+            change_pct=0.0,
+            pe_forward=11.0,
+            ev_to_gross_profit=6.0,
+            roic_pct=20.0,
+            roe_pct=5.0,
+            fcf_positive=True,
+            net_debt_to_ebitda=0.5,
+            above_sma200=True,
+            pct_below_52w_high=-12.0,
+        )
+        ev_roic = evaluate_buy_opportunity(m_roic)
+        self.assertEqual(ev_roic.red_flags, [])
+        self.assertEqual(ev_roic.score, 100)
+        self.assertEqual(ev_roic.signal, "OSTA")
+
+        # Puuttuva ROIC käyttää ROE-fallbackia
+        m_fallback = StockMetrics(
+            ticker="ROE",
+            name="Fallback Oyj",
+            price=50.0,
+            change_pct=0.0,
+            pe_forward=11.0,
+            ev_to_gross_profit=6.0,
+            roic_pct=None,
+            roe_pct=22.0,
+            fcf_positive=True,
+            net_debt_to_ebitda=0.5,
+            above_sma200=True,
+            pct_below_52w_high=-12.0,
+        )
+        ev_fb = evaluate_buy_opportunity(m_fallback)
+        self.assertEqual(ev_fb.data_coverage_pct, 88.0)
+        self.assertEqual(ev_fb.score, 100)
+        self.assertEqual(ev_fb.signal, "OSTA")
+        self.assertTrue(any("ROE" in r and "fallback" in r for r in ev_fb.reasons))
+
+    def test_high_ev_gp_adds_red_flag_and_blocks_buy(self):
+        m = StockMetrics(
+            ticker="EXP",
+            name="Expensive Oyj",
+            price=100.0,
+            change_pct=0.0,
+            pe_current=12.0,
+            pe_forward=12.0,
+            pe_hist_avg=16.0,
+            ev_to_gross_profit=22.0,
+            roic_pct=25.0,
+            fcf_positive=True,
+            net_debt_to_ebitda=0.5,
+            above_sma200=True,
+            pct_below_52w_high=-12.0,
+        )
+        ev = evaluate_buy_opportunity(m)
+        self.assertTrue(any("EV/GP" in rf for rf in ev.red_flags))
+        self.assertNotEqual(ev.signal, "OSTA")
+
     def test_exact_75_percent_coverage_allows_buy(self):
+        # Puuttuu pe_forward (12 p) + net_debt_to_ebitda (13 p) = 25 p -> kattavuus 75.0 %
         m = StockMetrics(
             ticker="COV75",
             name="Coverage 75 Oyj",
@@ -88,10 +262,11 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
             pe_current=10.0,
             pe_forward=None,
             pe_hist_avg=14.0,
-            roe_pct=20.0,
-            net_debt_to_ebitda=1.0,
+            ev_to_gross_profit=5.0,
+            roic_pct=20.0,
+            net_debt_to_ebitda=None,
             fcf_positive=True,
-            pct_below_52w_high=None,
+            pct_below_52w_high=-15.0,
             above_sma200=True,
         )
         ev = evaluate_buy_opportunity(m)
@@ -100,6 +275,7 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.signal, "OSTA")
 
     def test_low_coverage_blocks_buy_even_at_100_relative_score(self):
+        # Pankkiosake ilman Hist. P/E (12), EV/GP (12), Velka/EBITDA (13) ja FCF (15) -> kattavuus 48.0 % < 75 %
         m = StockMetrics(
             ticker="NDA-FI.HE",
             name="Nordea",
@@ -115,48 +291,52 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
             above_sma200=True,
         )
         ev = evaluate_buy_opportunity(m)
-        self.assertEqual(ev.data_coverage_pct, 53.0)
+        self.assertEqual(ev.data_coverage_pct, 48.0)
         self.assertEqual(ev.score, 100)
         self.assertEqual(ev.signal, "ODOTA")
 
     def test_red_flag_blocks_buy_even_with_high_score(self):
+        # Alle SMA200 (red flag) ja 52v huippu puuttuu -> 82/91 = 90, mutta punainen lippu estää OSTA-signaalin
         m = StockMetrics(
-            ticker="RED89",
+            ticker="RED90",
             name="Below SMA Oyj",
             price=90.0,
             change_pct=-1.0,
             pe_current=12.0,
             pe_forward=12.0,
             pe_hist_avg=16.0,
-            roe_pct=25.0,
+            ev_to_gross_profit=6.0,
+            roic_pct=25.0,
             net_debt_to_ebitda=0.5,
             fcf_positive=True,
             pct_below_52w_high=None,
             above_sma200=False,
         )
         ev = evaluate_buy_opportunity(m)
-        self.assertEqual(ev.data_coverage_pct, 90.0)
-        self.assertEqual(ev.score, 89)
+        self.assertEqual(ev.data_coverage_pct, 91.0)
+        self.assertEqual(ev.score, 90)
         self.assertIn("Alle SMA200", ev.red_flags)
         self.assertNotEqual(ev.signal, "OSTA")
 
     def test_red_flag_with_score_over_90_blocks_buy(self):
+        # Syvä lasku -46 % antaa punaisen lipun; muut täydet -> 91/100, kattavuus 100 % -> silti ODOTA
         m = StockMetrics(
-            ticker="DEEP90",
+            ticker="DEEP91",
             name="Deep Pullback Oyj",
             price=54.0,
             change_pct=-2.0,
             pe_current=10.0,
             pe_forward=9.0,
             pe_hist_avg=15.0,
-            roe_pct=22.0,
+            ev_to_gross_profit=6.0,
+            roic_pct=22.0,
             net_debt_to_ebitda=0.2,
             fcf_positive=True,
             pct_below_52w_high=-46.0,
             above_sma200=True,
         )
         ev = evaluate_buy_opportunity(m)
-        self.assertEqual(ev.score, 90)
+        self.assertEqual(ev.score, 91)
         self.assertEqual(ev.data_coverage_pct, 100.0)
         self.assertEqual(len(ev.red_flags), 1)
         self.assertEqual(ev.signal, "ODOTA")
@@ -167,6 +347,19 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
         self.assertEqual(ev.score, 0)
         self.assertEqual(ev.data_coverage_pct, 0.0)
         self.assertEqual(ev.signal, "VÄHENNÄ")
+        self.assertEqual(ev.missing_fields, ["Tuleva P/E", "Hist. P/E", "EV/GP"])
+
+        m_missing_return = StockMetrics(
+            ticker="NORET",
+            name="No Return Oyj",
+            price=10.0,
+            change_pct=0.0,
+            pe_current=10.0,
+            pe_forward=10.0,
+            pe_hist_avg=15.0,
+            ev_to_gross_profit=6.0,
+        )
+        self.assertIn("ROIC/ROE", evaluate_buy_opportunity(m_missing_return).missing_fields)
 
     def test_severe_debt_and_multiple_red_flags_trigger_sell(self):
         m = StockMetrics(
@@ -177,7 +370,8 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
             pe_current=40.0,
             pe_forward=35.0,
             pe_hist_avg=20.0,
-            roe_pct=4.0,
+            ev_to_gross_profit=25.0,
+            roic_pct=2.0,
             net_debt_to_ebitda=5.0,
             fcf_positive=False,
             pct_below_52w_high=-60.0,
@@ -189,14 +383,14 @@ class TestEvaluateBuyOpportunity(unittest.TestCase):
 
 
 class TestWatchlistAndSessions(unittest.TestCase):
-    def test_filter_watchlist_removes_intel_and_normalizes(self):
+    def test_filter_watchlist_keeps_intel_and_normalizes(self):
         result = filter_watchlist([" nvda ", "intc", "INTC", "", "neste.he"])
-        self.assertEqual(result, ["NVDA", "NESTE.HE"])
+        self.assertEqual(result, ["NVDA", "INTC", "INTC", "NESTE.HE"])
 
-    def test_get_active_watchlist_excludes_intel_and_deduplicates(self):
+    def test_get_active_watchlist_includes_intel_and_deduplicates(self):
         wl = get_active_watchlist()
         syms = [s["symbol"] for s in wl]
-        self.assertNotIn("INTC", syms)
+        self.assertIn("INTC", syms)
         self.assertIn("MSFT", syms)
         self.assertIn("NESTE.HE", syms)
         self.assertEqual(len(syms), len(set(syms)))
@@ -253,6 +447,8 @@ class TestAlertHistoryAndBot(unittest.TestCase):
             pe_forward=12.0,
             pe_hist_avg=16.0,
             roe_pct=25.0,
+            roic_pct=25.0,
+            ev_to_gross_profit=6.0,
             net_debt_to_ebitda=0.4,
             fcf_positive=True,
             pct_below_52w_high=-15.0,
@@ -314,7 +510,7 @@ class TestAlertHistoryAndBot(unittest.TestCase):
             )
             self.assertEqual(decoded_title, "OSTOHÄLYTYS: MSFT (92/100)")
 
-    def test_run_automatic_bot_4am_alert_dedup_and_excludes_intel(self):
+    def test_run_automatic_bot_4am_alert_dedup_and_includes_intel(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             hist_path = Path(tmpdir) / "alert_history.json"
             stocks = [
@@ -330,24 +526,26 @@ class TestAlertHistoryAndBot(unittest.TestCase):
                     now_local=four_am,
                     history_path=hist_path,
                 )
-                self.assertEqual(mock_send.call_count, 1)
-                kwargs = mock_send.call_args.kwargs
-                self.assertIn("MSFT", kwargs["title"])
-                self.assertIn("Ohut likviditeetti", kwargs["body"])
-                self.assertIn("data 100 %", kwargs["body"])
+                self.assertEqual(mock_send.call_count, 2)
+                titles = [c.kwargs["title"] for c in mock_send.call_args_list]
+                self.assertTrue(any("INTC" in t for t in titles))
+                self.assertTrue(any("MSFT" in t for t in titles))
+                first_body = mock_send.call_args_list[0].kwargs["body"]
+                self.assertIn("Ohut likviditeetti", first_body)
+                self.assertIn("data 100 %", first_body)
 
-                # Toinen ajo samana päivänä ei saa lähettää samaa hälytystä uudelleen
+                # Toinen ajo samana päivänä ei saa lähettää samoja hälytyksiä uudelleen
                 run_automatic_bot(
                     topic_url="https://ntfy.sh/test",
                     stocks=stocks,
                     now_local=datetime(2026, 12, 8, 12, 0, tzinfo=LOCAL_TZ),
                     history_path=hist_path,
                 )
-                self.assertEqual(mock_send.call_count, 1)
+                self.assertEqual(mock_send.call_count, 2)
 
             saved = json.loads(hist_path.read_text(encoding="utf-8"))
             self.assertIn("MSFT", saved)
-            self.assertNotIn("INTC", saved)
+            self.assertIn("INTC", saved)
 
     def test_run_automatic_bot_2045_delayed_digest_and_same_day_dedup_and_force_bypass(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -428,6 +626,8 @@ class TestAlertHistoryAndBot(unittest.TestCase):
                 "trailing_pe": 15.0,
                 "forward_pe": 13.0,
                 "roe_pct": 22.0,
+                "roic_pct": 19.5,
+                "ev_to_gross_profit": 7.2,
                 "net_debt_to_ebitda": 0.5,
                 "fcf_positive": True,
                 "pct_below_52w_high": -12.0,
@@ -440,10 +640,11 @@ class TestAlertHistoryAndBot(unittest.TestCase):
         ]
         with patch.object(tracker, "fetch_stock_data", side_effect=fake_fetch):
             metrics = fetch_watchlist_metrics(watchlist=wl, extra_tickers=["intc"])
-        self.assertEqual(len(metrics), 1)
-        self.assertEqual(metrics[0].ticker, "MSFT")
-        self.assertEqual(metrics[0].price, 120.5)
-        self.assertTrue(metrics[0].fcf_positive)
+        self.assertEqual([m.ticker for m in metrics], ["MSFT", "INTC"])
+        self.assertEqual(metrics[0].roic_pct, 19.5)
+        self.assertEqual(metrics[0].ev_to_gross_profit, 7.2)
+        self.assertEqual(metrics[1].price, 120.5)
+        self.assertTrue(metrics[1].fcf_positive)
 
 
 class TestNtfyMessages(unittest.TestCase):
@@ -458,6 +659,8 @@ class TestNtfyMessages(unittest.TestCase):
             "forward_pe": 8.2,
             "pe_hist_avg": None,
             "roe_pct": 29.3,
+            "roic_pct": 18.0,
+            "ev_to_gross_profit": 3.7,
             "net_debt_to_ebitda": 0.7,
             "fcf_positive": True,
             "pct_below_52w_high": -32.8,
@@ -475,9 +678,9 @@ class TestNtfyMessages(unittest.TestCase):
         opp_static = {"symbol": "MSFT", "name": "Microsoft", "exchange": "NASDAQ"}
         opp_ev = BuyEvaluation(
             signal="OSTA",
-            score=92,
-            data_coverage_pct=85.0,
-            reasons=["Kohtuullinen tuleva P/E 18.9", "Vahva ROE 34.2 %"],
+            score=93,
+            data_coverage_pct=88.0,
+            reasons=["Kohtuullinen tuleva P/E 18.9", "Vahva ROIC 28.0 %"],
             red_flags=[],
             missing_fields=["Hist. P/E"],
         )
@@ -492,9 +695,9 @@ class TestNtfyMessages(unittest.TestCase):
         self.assertEqual(title, "📊 Osakeaamu: Tiistai")
         self.assertIn("💼 Omat osakkeet:", body)
         self.assertIn("Neste: 24.14 € (+1.2%)", body)
-        self.assertIn("data 85%", body)
+        self.assertIn("data 88%", body)
         self.assertIn("✨ Uudet mahdollisuudet:", body)
-        self.assertIn("Microsoft: 458.57 $ (+0.8%) [🟢 OSTA 92/100, data 85%]", body)
+        self.assertIn("Microsoft: 458.57 $ (+0.8%) [🟢 OSTA 93/100, data 88%]", body)
         self.assertEqual(body.count("Neste"), 1)
 
     def test_evening_message_includes_coverage_and_news(self):
@@ -508,6 +711,8 @@ class TestNtfyMessages(unittest.TestCase):
             "forward_pe": 7.9,
             "pe_hist_avg": None,
             "roe_pct": 117.4,
+            "roic_pct": 70.0,
+            "ev_to_gross_profit": 12.4,
             "net_debt_to_ebitda": -0.2,
             "fcf_positive": True,
             "pct_below_52w_high": -46.2,
@@ -523,7 +728,8 @@ class TestNtfyMessages(unittest.TestCase):
             now=fixed_tue,
         )
         self.assertEqual(title, "📊 Osakeilta: Tiistai")
-        self.assertIn("NVIDIA: 130.87 $ (-3.1%) — 🟡 ODOTA (76/100, data 85%)", body)
+        # Pisteet = (12 + 6 + 18 + 15 + 13) / 88 = 64/88 = 73
+        self.assertIn("NVIDIA: 130.87 $ (-3.1%) — 🟡 ODOTA (73/100, data 88%)", body)
         self.assertIn("🗞️ Päivän uutispoiminnot:", body)
         self.assertIn("AI demand remains strong", body)
 
@@ -546,6 +752,8 @@ class TestStockToMetrics(unittest.TestCase):
         self.assertEqual(m.price, 0.0)
         self.assertEqual(m.change_pct, 0.0)
         self.assertIsNone(m.above_sma200)
+        self.assertIsNone(m.roic_pct)
+        self.assertIsNone(m.ev_to_gross_profit)
 
     def test_resolve_live_price_uses_extended_hours_when_pre_or_post(self):
         pre_info = {
@@ -599,6 +807,8 @@ class TestViewsAndScreener(unittest.TestCase):
             "forward_pe": None,
             "pe_hist_avg": None,
             "roe_pct": None,
+            "roic_pct": None,
+            "ev_to_gross_profit": None,
             "net_debt_to_ebitda": None,
             "fcf_positive": None,
             "pct_below_52w_high": None,
@@ -624,6 +834,8 @@ class TestViewsAndScreener(unittest.TestCase):
             "forward_pe": 18.0,
             "pe_hist_avg": None,
             "roe_pct": 30.0,
+            "roic_pct": 26.0,
+            "ev_to_gross_profit": 7.5,
             "net_debt_to_ebitda": 0.5,
             "fcf_positive": True,
             "pct_below_52w_high": -15.0,
@@ -639,8 +851,8 @@ class TestViewsAndScreener(unittest.TestCase):
             tracker.export_markdown_report([(item, static)], filename=out_path)
             with open(out_path, encoding="utf-8") as f:
                 content = f.read()
-            self.assertIn("92/100", content)
-            self.assertIn("85%", content)
+            self.assertIn("93/100", content)
+            self.assertIn("88%", content)
             self.assertIn("🟢 OSTA", content)
 
     def test_screen_opportunities_only_returns_buy_and_excludes_owned(self):
@@ -652,7 +864,8 @@ class TestViewsAndScreener(unittest.TestCase):
                     "price": 100.0,
                     "change_pct": 1.0,
                     "forward_pe": 10.0,
-                    "roe_pct": 25.0,
+                    "ev_to_gross_profit": 6.0,
+                    "roic_pct": 25.0,
                     "net_debt_to_ebitda": 0.5,
                     "fcf_positive": True,
                     "pct_below_52w_high": -15.0,
@@ -665,7 +878,8 @@ class TestViewsAndScreener(unittest.TestCase):
                     "price": 100.0,
                     "change_pct": 1.0,
                     "forward_pe": 10.0,
-                    "roe_pct": 25.0,
+                    "ev_to_gross_profit": 6.0,
+                    "roic_pct": 25.0,
                     "net_debt_to_ebitda": 0.5,
                     "fcf_positive": True,
                     "pct_below_52w_high": -15.0,
@@ -690,7 +904,7 @@ class TestViewsAndScreener(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0][1]["symbol"], "NEWBUY")
         self.assertEqual(hits[0][2].signal, "OSTA")
-        self.assertEqual(hits[0][2].data_coverage_pct, 85.0)
+        self.assertEqual(hits[0][2].data_coverage_pct, 88.0)
 
 
 if __name__ == "__main__":
