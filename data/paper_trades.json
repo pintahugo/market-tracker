@@ -1,0 +1,30 @@
+{
+  "updated_at": "2026-12-19T13:45:58.420122+02:00",
+  "trades": [
+    {
+      "id": "2026-12-19-PYPL",
+      "date": "2026-12-19",
+      "ticker": "PYPL",
+      "name": "PayPal Holdings, Inc.",
+      "currency": "USD",
+      "score": 100,
+      "entry_price": 55.37,
+      "spy_entry_price": 727.39,
+      "status": "active",
+      "report_filename": "2026-12-19-PYPL.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-19-PYPL.md",
+      "current_price": 55.37,
+      "current_spy_price": 727.39,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-19",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    }
+  ]
+}
