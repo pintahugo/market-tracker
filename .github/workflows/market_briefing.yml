@@ -5,6 +5,7 @@ on:
     # Ajetaan joka 15. minuutti arkisin (Ma-Pe) ympäri vuorokauden (Ma 00:00 UTC – Pe 23:45 UTC):
     # - Kattaa OMXH25, Nasdaq 100, S&P 500 sekä Aasian (Nikkei 225, Hang Seng, TW50, KOSPI 50, STI)
     # - Tunnistaa osakekohtaiset kaupankäyntisessiot (US 23/5 + Aasian pääsessiot) ja hälyttää heti 90+ paikoista
+    # - Generoi ja commitoi 90+ osakkeista reports/YYYY-MM-DD-TICKER.md -raportin sekä liittää URL:n ntfy Click-linkiksi
     # - Lähettää iltakatsauksen klo 20:00 Suomen aikaa (20:00–20:59 ikkunassa, max 1x/päivä)
     - cron: '*/15 * * * 1-5'
   workflow_dispatch: # Mahdollistaa ajon manuaalisesti yhdellä klikkauksella GitHubista
@@ -17,6 +18,9 @@ on:
         options:
           - "false"
           - "true"
+
+permissions:
+  contents: write
 
 concurrency:
   group: market-briefing-${{ github.ref }}

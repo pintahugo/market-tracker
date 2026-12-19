@@ -1,5 +1,6 @@
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -19,6 +20,8 @@ from tracker import (
     StockMetrics,
     _extract_series_from_download,
     build_metrics_from_cache_and_price,
+    build_report_filename,
+    build_report_url,
     can_send_buy_alert_today,
     can_send_evening_digest_today,
     compute_ev_to_gross_profit,
@@ -29,6 +32,7 @@ from tracker import (
     filter_watchlist,
     format_evening_message,
     format_morning_message,
+    generate_buy_report_markdown,
     get_active_watchlist,
     get_stock_session_info,
     get_us_session_info,
@@ -37,6 +41,7 @@ from tracker import (
     load_alert_history,
     load_fundamentals_cache,
     parse_universe_arg,
+    publish_reports_to_git,
     record_buy_alert_sent,
     record_evening_digest_sent,
     run_automatic_bot,
@@ -1220,6 +1225,218 @@ class TestFundamentalsCacheAndBulkScan(unittest.TestCase):
             tracker.fetch_bulk_prices(["7203.T", "0700.HK"], include_extended=True, sleep_seconds=0.0)
         self.assertEqual(len(calls), 1)
         self.assertFalse(calls[0][1])
+
+
+class TestBuyReports(unittest.TestCase):
+    def _kalmar_like(self) -> StockMetrics:
+        return StockMetrics(
+            ticker="KALMAR.HE",
+            name="Kalmar Oyj B",
+            price=40.5,
+            change_pct=1.4,
+            pe_current=13.7,
+            pe_forward=7.2,
+            pe_hist_avg=None,
+            roe_pct=23.5,
+            roic_pct=24.1,
+            ev_to_gross_profit=4.9,
+            net_debt_to_ebitda=-0.13,
+            fcf_positive=True,
+            pct_below_52w_high=-20.8,
+            above_sma200=True,
+            currency="EUR",
+            market_cap=2.6e9,
+            target_price=46.0,
+            recommendation="hold",
+            dividend_yield=3.09,
+            sector="Financial Services",
+            fifty_two_high=51.15,
+            fifty_two_low=33.82,
+            sma200=39.83,
+        )
+
+    def test_generate_buy_report_markdown_contains_all_required_sections_and_dynamic_risks(self):
+        m = self._kalmar_like()
+        ev = evaluate_buy_opportunity(m)
+        self.assertEqual(ev.signal, "OSTA")
+        self.assertGreaterEqual(ev.score, 90)
+
+        dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+        md = generate_buy_report_markdown(
+            m,
+            ev,
+            session_label="Pääsessio (09:30–16:00 ET)",
+            thin_liquidity=True,
+            now_local=dt,
+        )
+
+        self.assertIn("# 🟢 Ostoraportti: Kalmar Oyj B (KALMAR.HE)", md)
+        self.assertIn(f"**{ev.score}/100**", md)
+        self.assertIn("**88%**", md)
+        self.assertIn("ROIC (pääoman tuotto)", md)
+        self.assertIn("24.1 %", md)
+        self.assertIn("EV/GP", md)
+        self.assertIn("4.9x", md)
+        self.assertIn("7.2", md)
+        self.assertIn("-0.13x", md)
+        self.assertIn("Positiivinen", md)
+        self.assertIn("Yli SMA200 (39.83)", md)
+        self.assertIn("Hist. P/E", md)
+        # Dynaamisesti tuotetut riskit
+        self.assertIn("Ohut likviditeetti", md)
+        self.assertIn("syklinen tulospiikki", md)
+        self.assertIn("arvoansa (value trap)", md)
+        self.assertIn("Rahoitus-/vakuutusalan tase", md)
+        # Toimintamalli jatkoon
+        self.assertIn("## Toimintamalli jatkoon", md)
+        self.assertIn("1. **Tarkista uutiset", md)
+        self.assertIn("5. **Seuraa sijoitusteesiä:**", md)
+
+    def test_build_report_filename_and_url(self):
+        dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+        fname = build_report_filename(" kalmar.he ", now_local=dt)
+        self.assertEqual(fname, "2026-12-08-KALMAR.HE.md")
+        self.assertEqual(
+            build_report_url(fname),
+            "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-08-KALMAR.HE.md",
+        )
+        with patch.dict(os.environ, {"GITHUB_REPOSITORY": "acme/bot", "GITHUB_REF_NAME": "prod"}):
+            self.assertEqual(
+                build_report_url(fname),
+                "https://github.com/acme/bot/blob/prod/reports/2026-12-08-KALMAR.HE.md",
+            )
+
+    def test_send_ntfy_message_sets_click_header(self):
+        mock_resp = MagicMock()
+        url = "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-08-KALMAR.HE.md"
+        with patch.object(tracker.requests, "post", return_value=mock_resp) as mock_post:
+            send_ntfy_message(
+                topic_url="https://ntfy.sh/test-topic",
+                title="OSTOHÄLYTYS: KALMAR.HE (100/100)",
+                body="Test",
+                click_url=url,
+            )
+            self.assertEqual(mock_post.call_args.kwargs["headers"]["Click"], url)
+
+            send_ntfy_message(
+                topic_url="https://ntfy.sh/test-topic",
+                title="Testi",
+                body="Ilman linkkiä",
+            )
+            self.assertNotIn("Click", mock_post.call_args.kwargs["headers"])
+
+    def test_run_automatic_bot_writes_publishes_before_sending_and_attaches_click_url(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            reports_dir = Path(tmpdir) / "reports"
+            stock = self._kalmar_like()
+            dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            call_order = []
+
+            def fake_publish(paths):
+                call_order.append(("publish", [p.name for p in paths]))
+                return True
+
+            def fake_send(**kwargs):
+                call_order.append(("send", kwargs))
+
+            with patch.object(tracker, "send_ntfy_message", side_effect=fake_send):
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[stock],
+                    now_local=dt,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=fake_publish,
+                )
+
+            expected_name = "2026-12-08-KALMAR.HE.md"
+            expected_url = f"https://github.com/pintahugo/market-tracker/blob/main/reports/{expected_name}"
+            self.assertTrue((reports_dir / expected_name).exists())
+            self.assertEqual([c[0] for c in call_order], ["publish", "send"])
+            self.assertEqual(call_order[0][1], [expected_name])
+            sent_kwargs = call_order[1][1]
+            self.assertEqual(sent_kwargs["click_url"], expected_url)
+            self.assertTrue(sent_kwargs["body"].endswith(expected_url))
+
+            saved = json.loads(hist_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["KALMAR.HE"]["report_url"], expected_url)
+
+    def test_run_automatic_bot_omits_click_url_when_publish_fails(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            hist_path = Path(tmpdir) / "alert_history.json"
+            reports_dir = Path(tmpdir) / "reports"
+            stock = self._kalmar_like()
+            dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[stock],
+                    now_local=dt,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: False,
+                )
+
+            mock_send.assert_called_once()
+            kwargs = mock_send.call_args.kwargs
+            self.assertIsNone(kwargs["click_url"])
+            self.assertIn("Paikallinen raportti: reports/2026-12-08-KALMAR.HE.md", kwargs["body"])
+            self.assertNotIn("https://github.com/", kwargs["body"])
+
+    def test_publish_reports_to_git_commits_and_pushes_to_temp_bare_repo(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            bare = base / "remote.git"
+            work = base / "work"
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare), str(work)], check=True, capture_output=True)
+            subprocess.run(["git", "checkout", "-B", "main"], cwd=str(work), check=True, capture_output=True)
+            (work / "README.md").write_text("init\n", encoding="utf-8")
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "add", "README.md"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=str(work), check=True, capture_output=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=str(work), check=True, capture_output=True)
+
+            report_file = work / "reports" / "2026-12-08-KALMAR.HE.md"
+            report_file.parent.mkdir(parents=True, exist_ok=True)
+            report_file.write_text("# Ostoraportti\n", encoding="utf-8")
+            # Lisätään myös epäolennaista muutosta, jonka EI saa päätyä committiin
+            (work / "README.md").write_text("dirty\n", encoding="utf-8")
+
+            ok = publish_reports_to_git([report_file], repo_root=work, remote="origin", branch="main")
+            self.assertTrue(ok)
+
+            # Varmista että remote main sai vain raporttitiedoston
+            files_in_head = subprocess.run(
+                ["git", "show", "--name-only", "--pretty=", "HEAD"],
+                cwd=str(bare),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip().splitlines()
+            self.assertEqual(files_in_head, ["reports/2026-12-08-KALMAR.HE.md"])
+
+            # Idempotentti toinen ajo ei tee uutta committia
+            count_before = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD"],
+                cwd=str(bare),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertTrue(publish_reports_to_git([report_file], repo_root=work, remote="origin", branch="main"))
+            count_after = subprocess.run(
+                ["git", "rev-list", "--count", "HEAD"],
+                cwd=str(bare),
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(count_before, count_after)
 
     def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
         with tempfile.TemporaryDirectory() as tmpdir:

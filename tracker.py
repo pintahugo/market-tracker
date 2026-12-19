@@ -9,6 +9,8 @@ import os
 import sys
 import json
 import math
+import re
+import subprocess
 import time
 import random
 import argparse
@@ -44,6 +46,9 @@ BULK_PRICE_CHUNK_SIZE = 50
 EVENING_DIGEST_HISTORY_KEY = "__EVENING_DIGEST__"
 DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
 DEFAULT_INDICES = ALL_INDICES
+REPORTS_DIR = Path("reports")
+DEFAULT_GITHUB_REPO = "pintahugo/market-tracker"
+DEFAULT_GITHUB_BRANCH = "main"
 
 
 # --- TIETORAKENTEET ---
@@ -63,6 +68,15 @@ class StockMetrics:
     above_sma200: Optional[bool] = None
     roic_pct: Optional[float] = None
     ev_to_gross_profit: Optional[float] = None
+    currency: Optional[str] = None
+    market_cap: Optional[float] = None
+    target_price: Optional[float] = None
+    recommendation: Optional[str] = None
+    dividend_yield: Optional[float] = None
+    sector: Optional[str] = None
+    fifty_two_high: Optional[float] = None
+    fifty_two_low: Optional[float] = None
+    sma200: Optional[float] = None
 
 
 @dataclass
@@ -510,6 +524,15 @@ def stock_to_metrics(item: dict, static: Optional[dict] = None) -> StockMetrics:
         above_sma200=item.get("above_sma200"),
         roic_pct=_safe_float(item.get("roic_pct")),
         ev_to_gross_profit=_safe_float(item.get("ev_to_gross_profit")),
+        currency=item.get("currency"),
+        market_cap=_safe_float(item.get("market_cap")),
+        target_price=_safe_float(item.get("target_price")),
+        recommendation=item.get("recommendation"),
+        dividend_yield=_safe_float(item.get("dividend_yield")),
+        sector=item.get("sector"),
+        fifty_two_high=_safe_float(item.get("fifty_two_high")),
+        fifty_two_low=_safe_float(item.get("fifty_two_low")),
+        sma200=_safe_float(item.get("sma200")),
     )
 
 
@@ -710,6 +733,7 @@ def _compute_fundamentals_from_info(info: dict, ticker, fetch_statements: bool =
         "dividend_yield": info.get("dividendYield"),
         "target_price": _safe_float(info.get("targetMeanPrice")),
         "recommendation": info.get("recommendationKey"),
+        "sector": info.get("sector"),
     }
 
 
@@ -769,6 +793,7 @@ def fetch_stock_data(symbol):
         "fifty_two_high": high52,
         "target_price": fund["target_price"],
         "recommendation": fund["recommendation"],
+        "sector": fund["sector"],
     }
 
 def print_rich_table(stock_items):
@@ -1099,13 +1124,17 @@ def record_buy_alert_sent(
     score: int,
     history: dict[str, dict],
     now_local: Optional[datetime] = None,
+    report_url: Optional[str] = None,
 ) -> None:
     today_str, now_dt = _local_today_and_now(now_local)
-    history[ticker.strip().upper()] = {
+    entry: dict = {
         "date": today_str,
         "score": int(score),
         "sent_at": now_dt.isoformat(),
     }
+    if report_url:
+        entry["report_url"] = report_url
+    history[ticker.strip().upper()] = entry
 
 
 def can_send_evening_digest_today(
@@ -1126,6 +1155,260 @@ def record_evening_digest_sent(
     }
 
 
+# --- 4B. 90+ OSTORAPORTIT (MARKDOWN + GIT-JULKAISU) ---
+def sanitize_report_ticker(ticker: str) -> str:
+    """Normalisoi osaketickerin turvalliseksi tiedostonimeen."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", (ticker or "").strip().upper())
+    return cleaned.strip("._") or "UNKNOWN"
+
+
+def build_report_filename(ticker: str, now_local: Optional[datetime] = None) -> str:
+    today_str, _ = _local_today_and_now(now_local)
+    return f"{today_str}-{sanitize_report_ticker(ticker)}.md"
+
+
+def build_report_url(
+    filename: str,
+    repo: Optional[str] = None,
+    branch: Optional[str] = None,
+) -> str:
+    repo_slug = (repo or os.environ.get("GITHUB_REPOSITORY") or DEFAULT_GITHUB_REPO).strip().strip("/")
+    branch_name = (branch or os.environ.get("GITHUB_REF_NAME") or DEFAULT_GITHUB_BRANCH).strip().strip("/")
+    return f"https://github.com/{repo_slug}/blob/{branch_name}/reports/{filename}"
+
+
+def _build_report_risk_notes(
+    m: StockMetrics,
+    ev: BuyEvaluation,
+    thin_liquidity: bool,
+) -> list[str]:
+    notes: list[str] = []
+    if thin_liquidity:
+        notes.append(
+            "**Ohut likviditeetti:** Kaupankäynti tapahtuu pääsession ulkopuolella, jolloin osto- ja myyntilaidan erotus (spread) voi olla leveä. Käytä rajahintatoimeksiantoa."
+        )
+    if (m.pe_forward is not None and m.pe_forward < 8.0) or (m.roic_pct is not None and m.roic_pct > 45.0):
+        notes.append(
+            "**Mahdollinen syklinen tulospiikki:** Poikkeuksellisen matala tuleva P/E tai erittäin korkea ROIC voi viitata suhdannehuippuun. Tarkista, kestääkö tulostaso heikommassa markkinassa."
+        )
+    rec_key = (m.recommendation or "").lower().replace("_", "").replace(" ", "")
+    if any(tag in rec_key for tag in ("hold", "neutral", "underperform", "underweight", "sell")):
+        rec_fi, _ = map_recommendation(m.recommendation)
+        notes.append(
+            f"**Mahdollinen arvoansa (value trap):** Analyytikkokonsensus on varovainen (**{rec_fi}**), vaikka kertoimet näyttävät edullisilta. Selvitä, hinnoitteleeko markkina kasvun hidastumista tai kilpailupainetta."
+        )
+    if m.sector and "financial" in m.sector.lower():
+        notes.append(
+            "**Rahoitus-/vakuutusalan tase:** Tämän toimialan taserakenne poikkeaa teollisuusyhtiöistä, joten EV/GP ja Net Debt / EBITDA eivät ole yksinään luotettavia vertailumittareita."
+        )
+    if ev.missing_fields:
+        notes.append(
+            f"**Puuttuvat tunnusluvut:** Seuraavia mittareita ei saatu Yahoo Financesta ({', '.join(ev.missing_fields)}). Pisteytys on skaalattu saatavilla oleviin lukuihin (datakattavuus {_format_coverage_pct(ev.data_coverage_pct)})."
+        )
+    notes.append(
+        "**Kvantitatiivisen seulan rajoitukset:** Botti ei lue tuoreita tulosvaroituksia, oikeusjuttuja, johdon muutoksia tai toimialan murrosta. Tarkista viimeisimmät uutiset ja osavuosikatsaus."
+    )
+    return notes
+
+
+def generate_buy_report_markdown(
+    m: StockMetrics,
+    ev: BuyEvaluation,
+    session_label: str,
+    thin_liquidity: bool,
+    now_local: Optional[datetime] = None,
+) -> str:
+    """Rakentaa selkeän ja mobiiliystävällisen Markdown-ostoraportin 90+ signaalille."""
+    _, now_dt = _local_today_and_now(now_local)
+    curr = m.currency or "USD"
+    price_txt = format_currency(m.price, curr)
+    chg_txt = f"{m.change_pct:+.2f} %"
+    cov_txt = _format_coverage_pct(ev.data_coverage_pct)
+    rec_fi, _ = map_recommendation(m.recommendation)
+    target_plain = format_target_price(m.target_price, m.price, curr)
+    for tag in ("[green]", "[/green]", "[red]", "[/red]"):
+        target_plain = target_plain.replace(tag, "")
+
+    mcap_txt = format_market_cap(m.market_cap, curr) if m.market_cap is not None else "N/A"
+    div_txt = format_dividend(m.dividend_yield) if m.dividend_yield is not None else "N/A"
+
+    lines = [
+        f"# 🟢 Ostoraportti: {m.name} ({m.ticker})",
+        "",
+        f"**Generoitu:** {now_dt.strftime('%d.%m.%Y klo %H:%M %Z')}  ",
+        f"**Signaali:** 🟢 {ev.signal} | **Kokonaispisteet:** **{ev.score}/100** | **Datakattavuus:** **{cov_txt}**  ",
+        f"**Hinta:** {price_txt} ({chg_txt}) | **Sessio:** {session_label}",
+        "",
+        "## Yhteenveto",
+        "",
+        "| Mittari | Arvo |",
+        "| :--- | :--- |",
+        f"| Kokonaispisteet | **{ev.score}/100** |",
+        f"| Datakattavuus | **{cov_txt}** |",
+        f"| Hinta (päivän muutos) | {price_txt} ({chg_txt}) |",
+        f"| Markkina-arvo | {mcap_txt} |",
+        f"| Osinkotuotto | {div_txt} |",
+        f"| Analyytikkokonsensus | {rec_fi} |",
+        f"| Tavoitehinta (nousuvara) | {target_plain} |",
+        f"| Toimiala | {m.sector or 'N/A'} |",
+        "",
+        "## Miksi osake ylitti 90/100-rajan?",
+        "",
+    ]
+
+    if ev.reasons:
+        for reason in ev.reasons:
+            lines.append(f"- ✅ {reason}")
+    else:
+        lines.append("- ✅ Vahvat kvantitatiiviset perustekijät ilman punaisia lippuja.")
+
+    pe_hist_txt = (
+        f"{m.pe_current:.1f} (hist. ka {m.pe_hist_avg:.1f})"
+        if (m.pe_current is not None and m.pe_hist_avg is not None)
+        else (f"{m.pe_current:.1f} (hist. ka puuttuu)" if m.pe_current is not None else "N/A")
+    )
+    pe_fwd_txt = f"{m.pe_forward:.1f}" if m.pe_forward is not None else "N/A"
+    evgp_txt = f"{m.ev_to_gross_profit:.1f}x" if m.ev_to_gross_profit is not None else "N/A"
+    roic_txt = f"{m.roic_pct:.1f} %" if m.roic_pct is not None else "N/A"
+    roe_txt = f"{m.roe_pct:.1f} %" if m.roe_pct is not None else "N/A"
+    nd_txt = f"{m.net_debt_to_ebitda:.2f}x" if m.net_debt_to_ebitda is not None else "N/A"
+    fcf_txt = "Positiivinen" if m.fcf_positive is True else ("Negatiivinen" if m.fcf_positive is False else "N/A")
+    sma_txt = (
+        f"Yli SMA200 ({m.sma200:.2f})" if (m.above_sma200 is True and m.sma200 is not None)
+        else ("Yli SMA200" if m.above_sma200 is True
+              else (f"Alle SMA200 ({m.sma200:.2f})" if (m.above_sma200 is False and m.sma200 is not None)
+                    else ("Alle SMA200" if m.above_sma200 is False else "N/A")))
+    )
+    high_txt = f"{m.pct_below_52w_high:+.1f} %" if m.pct_below_52w_high is not None else "N/A"
+
+    lines.extend([
+        "",
+        "### Keskeiset tunnusluvut",
+        "",
+        "| Tunnusluku | Arvo | Painoarvo |",
+        "| :--- | :--- | :---: |",
+        f"| Tuleva P/E | {pe_fwd_txt} | 12 p |",
+        f"| Nykyinen P/E vs. historia | {pe_hist_txt} | 12 p |",
+        f"| EV/GP | {evgp_txt} | 12 p |",
+        f"| ROIC (pääoman tuotto) | {roic_txt} (ROE: {roe_txt}) | 18 p |",
+        f"| Vapaa kassavirta (FCF) | {fcf_txt} | 15 p |",
+        f"| Net Debt / EBITDA | {nd_txt} | 13 p |",
+        f"| SMA200-trendi | {sma_txt} | 9 p |",
+        f"| Etäisyys 52v huipusta | {high_txt} | 9 p |",
+    ])
+
+    if ev.missing_fields:
+        lines.extend([
+            "",
+            f"> **Huom:** Puuttuvat mittarit ({', '.join(ev.missing_fields)}) on jätetty pois jakajasta, jotta pisteytys ({ev.score}/100) heijastaa saatavilla olevaa dataa ({cov_txt}).",
+        ])
+
+    lines.extend([
+        "",
+        "## Keskeiset riskit ja huomioitavat asiat",
+        "",
+    ])
+    for note in _build_report_risk_notes(m, ev, thin_liquidity):
+        lines.append(f"- ⚠️ {note}")
+
+    lines.extend([
+        "",
+        "## Toimintamalli jatkoon",
+        "",
+        "1. **Tarkista uutiset ja osavuosikatsaus:** Lue yhtiön viimeisin tulosjulkistus ja varmista, ettei taustalla ole tuoretta tulosvaroitusta tai rakenteellista ongelmaa.",
+        "2. **Selvitä edullisuuden syy:** Arvioi, onko kyse tilapäisestä kurssireaktiosta vai syklisestä huipputuloksesta / kiristyvästä kilpailusta.",
+        "3. **Mitoita positio ja hajautus:** Älä keskitä liikaa yksittäiseen yhtiöön tai toimialaan — harkitse porrastettua ostoa.",
+        "4. **Käytä rajahintatoimeksiantoa (limit order):** Aseta toimeksiantoon selkeä enimmäishinta, erityisesti pääsession ulkopuolella tai ulkomaisissa pörsseissä.",
+        "5. **Seuraa sijoitusteesiä:** Aseta etukäteen ehdot, joiden perusteella lisäät tai vähennät (esim. käänne kassavirrassa, velkaantumisessa tai SMA200-trendissä).",
+        "",
+        "---",
+        "*Tämä raportti on luotu automaattisesti kvantitatiivisen seulan perusteella eikä se ole sijoitusneuvonta. Tee aina oma arviointi ennen sijoituspäätöstä.*",
+        "",
+    ])
+    return "\n".join(lines)
+
+
+def write_buy_report(
+    m: StockMetrics,
+    ev: BuyEvaluation,
+    session_label: str,
+    thin_liquidity: bool,
+    reports_dir: Path = REPORTS_DIR,
+    now_local: Optional[datetime] = None,
+) -> Path:
+    """Kirjoittaa 90+ ostoraportin reports/-kansioon ja palauttaa tiedostopolun."""
+    reports_dir.mkdir(parents=True, exist_ok=True)
+    target = reports_dir / build_report_filename(m.ticker, now_local)
+    content = generate_buy_report_markdown(m, ev, session_label, thin_liquidity, now_local)
+    target.write_text(content, encoding="utf-8")
+    return target
+
+
+def publish_reports_to_git(
+    report_paths: list[Path],
+    repo_root: Optional[Path] = None,
+    remote: str = "origin",
+    branch: Optional[str] = None,
+) -> bool:
+    """Commitoi ja puskee generoidut raporttitiedostot Git-repoon."""
+    if not report_paths:
+        return True
+
+    cwd = (repo_root if repo_root is not None else Path.cwd()).resolve()
+    target_branch = (branch or os.environ.get("GITHUB_REF_NAME") or DEFAULT_GITHUB_BRANCH).strip()
+
+    rel_paths: list[str] = []
+    for p in report_paths:
+        resolved = p.resolve()
+        try:
+            rel_paths.append(str(resolved.relative_to(cwd)))
+        except ValueError:
+            rel_paths.append(str(p))
+
+    def _run_git(args: list[str]) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["git"] + args,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Varmista git-tekijätiedot (esim. GitHub Actions -ympäristössä)
+    if not _run_git(["config", "user.name"]).stdout.strip():
+        _run_git(["config", "user.name", "github-actions[bot]"])
+    if not _run_git(["config", "user.email"]).stdout.strip():
+        _run_git(["config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"])
+
+    add_res = _run_git(["add", "--"] + rel_paths)
+    if add_res.returncode != 0:
+        print(f"⚠️  Raporttien git add epäonnistui: {add_res.stderr.strip()}")
+        return False
+
+    # Ei uusia muutoksia -> idempotentti onnistuminen
+    diff_res = _run_git(["diff", "--cached", "--quiet", "--"] + rel_paths)
+    if diff_res.returncode == 0:
+        return True
+
+    tickers_label = ", ".join(Path(rp).stem for rp in rel_paths[:3])
+    if len(rel_paths) > 3:
+        tickers_label += f" (+{len(rel_paths) - 3})"
+    commit_res = _run_git(["commit", "-m", f"chore(reports): lisää ostoraportti {tickers_label}"])
+    if commit_res.returncode != 0:
+        print(f"⚠️  Raporttien git commit epäonnistui: {commit_res.stderr.strip() or commit_res.stdout.strip()}")
+        return False
+
+    push_res = _run_git(["push", remote, f"HEAD:{target_branch}"])
+    if push_res.returncode != 0:
+        _run_git(["pull", "--rebase", "--autostash", remote, target_branch])
+        push_res = _run_git(["push", remote, f"HEAD:{target_branch}"])
+        if push_res.returncode != 0:
+            print(f"⚠️  Raporttien git push epäonnistui: {push_res.stderr.strip() or push_res.stdout.strip()}")
+            return False
+
+    return True
+
+
 # --- 5. NTFY-LÄHETYS (AUTOMAATTINEN 90+ HÄLYTYS + KLO 20:00 ILTAKATSAUS) ---
 def send_ntfy_message(
     topic_url: str,
@@ -1134,6 +1417,7 @@ def send_ntfy_message(
     priority: str = "default",
     tags: Optional[list[str]] = None,
     token: Optional[str] = None,
+    click_url: Optional[str] = None,
 ) -> None:
     encoded_title = title if title.isascii() else Header(title, "utf-8").encode()
     headers = {
@@ -1144,6 +1428,8 @@ def send_ntfy_message(
         headers["Tags"] = ",".join(tags)
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    if click_url:
+        headers["Click"] = click_url
 
     response = requests.post(topic_url, data=body.encode("utf-8"), headers=headers, timeout=10)
     response.raise_for_status()
@@ -1163,6 +1449,10 @@ def run_automatic_bot(
     now_local: Optional[datetime] = None,
     history_path: Optional[Path] = None,
     confirm_stock_fn: Optional[Callable[[str], Optional[StockMetrics]]] = None,
+    reports_dir: Optional[Path] = None,
+    publish_reports_fn: Optional[Callable[[list[Path]], bool]] = None,
+    report_repo: Optional[str] = None,
+    report_branch: Optional[str] = None,
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
@@ -1170,6 +1460,8 @@ def run_automatic_bot(
     2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
        ilman punaisia lippuja aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
        Jos confirm_stock_fn on annettu, vahvistaa ehdokkaan live-datalla ennen lähetystä.
+       Jos reports_dir on annettu, kirjoittaa Markdown-raportin ja (publish_reports_fn:n avulla)
+       julkaisee sen repoon ennen ntfy-ilmoituksen lähetystä Click-linkkeineen.
     3) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
        (enintään kerran päivässä, paitsi force_evening_digest=True).
     """
@@ -1185,7 +1477,7 @@ def run_automatic_bot(
         evaluated.append((m, evaluate_buy_opportunity(m)))
 
     # A. Automaattiset 90+ ostohälytykset (osakekohtainen sessiotarkistus: US 23/5 + Aasia)
-    alerts_sent = 0
+    pending_alerts: list[tuple[StockMetrics, BuyEvaluation, str, bool]] = []
     for idx, (m, ev) in enumerate(evaluated):
         if (
             ev.signal != "OSTA"
@@ -1214,6 +1506,28 @@ def run_automatic_bot(
                 continue
             alert_m, alert_ev = confirmed_m, confirmed_ev
 
+        pending_alerts.append((alert_m, alert_ev, stock_session_label, stock_thin))
+
+    written_reports: dict[str, Path] = {}
+    published = False
+    if reports_dir is not None and pending_alerts:
+        written_paths: list[Path] = []
+        for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
+            rpath = write_buy_report(
+                alert_m,
+                alert_ev,
+                stock_session_label,
+                stock_thin,
+                reports_dir=reports_dir,
+                now_local=current_local,
+            )
+            written_reports[alert_m.ticker.strip().upper()] = rpath
+            written_paths.append(rpath)
+        if publish_reports_fn is not None:
+            published = bool(publish_reports_fn(written_paths))
+
+    alerts_sent = 0
+    for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
         reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
         liquidity_note = (
             "\nHUOM: Ohut likviditeetti (tarkista spread ennen toimeksiantoa)."
@@ -1222,10 +1536,20 @@ def run_automatic_bot(
         )
         missing_txt = f"\nPuuttuu: {', '.join(alert_ev.missing_fields)}" if alert_ev.missing_fields else ""
 
+        rpath = written_reports.get(alert_m.ticker.strip().upper())
+        report_url: Optional[str] = None
+        report_line = ""
+        if rpath is not None:
+            if published:
+                report_url = build_report_url(rpath.name, repo=report_repo, branch=report_branch)
+                report_line = f"\n📄 Raportti: {report_url}"
+            else:
+                report_line = f"\n📄 Paikallinen raportti: reports/{rpath.name}"
+
         alert_body = (
             f"OSTO 90+: {alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)\n"
             f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {stock_session_label}\n"
-            f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}"
+            f"Miksi nyt: {reasons_txt}{liquidity_note}{missing_txt}{report_line}"
         )
         send_ntfy_message(
             topic_url=topic_url,
@@ -1234,8 +1558,15 @@ def run_automatic_bot(
             priority="urgent",
             tags=["rotating_light", "chart_with_upwards_trend"],
             token=token,
+            click_url=report_url,
         )
-        record_buy_alert_sent(alert_m.ticker, alert_ev.score, history, current_local)
+        record_buy_alert_sent(
+            alert_m.ticker,
+            alert_ev.score,
+            history,
+            current_local,
+            report_url=report_url,
+        )
         alerts_sent += 1
 
     if alerts_sent:
@@ -1554,6 +1885,15 @@ def build_metrics_from_cache_and_price(
         above_sma200=above_sma200,
         roic_pct=_safe_float(entry.get("roic_pct")),
         ev_to_gross_profit=ev_to_gross_profit,
+        currency=entry.get("currency"),
+        market_cap=_safe_float(entry.get("market_cap")),
+        target_price=_safe_float(entry.get("target_price")),
+        recommendation=entry.get("recommendation"),
+        dividend_yield=_safe_float(entry.get("dividend_yield")),
+        sector=entry.get("sector"),
+        fifty_two_high=high52,
+        fifty_two_low=_safe_float(entry.get("fifty_two_low")),
+        sma200=sma200,
     )
 
 
@@ -1846,6 +2186,7 @@ def main():
     parser.add_argument("--max-refresh", type=int, default=DEFAULT_MAX_REFRESH_PER_RUN, help="Välimuistista päivitettävien osakkeiden enimmäismäärä per ajo (0 = kaikki)")
     parser.add_argument("--topic-url", type=str, default=os.environ.get("NTFY_TOPIC_URL", DEFAULT_NTFY_TOPIC_URL), help="ntfy.sh topic-URL")
     parser.add_argument("--token", type=str, default=os.environ.get("NTFY_TOKEN"), help="Valinnainen ntfy Bearer-token")
+    parser.add_argument("--no-publish-reports", action="store_true", help="Generoi raportit paikallisesti mutta älä commitoi/puske niitä Git-repoon")
     parser.add_argument("--add", "-a", type=str, help="Lisää uusi symboli tilapäisesti mukaan seurantaan")
     parser.add_argument("--signals", "-s", action="store_true", help="Näytä yksityiskohtainen sijoitussignaalianalyysi (aliarvostus & ostohetki)")
     args = parser.parse_args()
@@ -1893,6 +2234,8 @@ def main():
             force_evening_digest=args.evening_digest,
             token=args.token,
             confirm_stock_fn=_confirm_live,
+            reports_dir=REPORTS_DIR,
+            publish_reports_fn=(None if args.no_publish_reports else publish_reports_to_git),
         )
         return
 
