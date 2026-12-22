@@ -1,14 +1,14 @@
 # 📈 Paper Trading -seuranta
 
-**Päivitetty:** 22.12.2026 klo 04:13 EET  
+**Päivitetty:** 22.12.2026 klo 18:26 EET  
 Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S&P 500 / `SPY`).
 
 ## Yhteenveto
 
 | Mittari | Arvo |
 | :--- | :--- |
-| Seurattuja hälytyksiä yhteensä | **58** |
-| Avoimet (active) | **58** |
+| Seurattuja hälytyksiä yhteensä | **59** |
+| Avoimet (active) | **59** |
 | Historialliset / päättyneet | **0** |
 | Osumaprosentti (tuotto > 0 %) | **1.7 %** |
 | Voittaa SPY:n (ylituotto > 0 %) | **1.7 %** |
@@ -49,6 +49,7 @@ Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S
 | 2026-12-22 | [UPS](./2026-12-22-UPS.md) | 92 | 112.48 | 112.48 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-22 | [WRB](./2026-12-22-WRB.md) | 93 | 72.69 | 72.69 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-22 | [7269.T](./2026-12-22-7269.T.md) | 100 | 2230.50 | 2230.50 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-22 | [PDD](./2026-12-22-PDD.md) | 100 | 88.98 | 88.98 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-21 | [KCR.HE](./2026-12-21-KCR.HE.md) | 93 | 29.98 | 29.98 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-21 | [MU](./2026-12-21-MU.md) | 90 | 810.82 | 794.95 | -1.96 % | +0.00 % | — | — | — | ⚠️ 1 |
 | 2026-12-21 | [PDD](./2026-12-21-PDD.md) | 100 | 88.88 | 87.61 | -1.43 % | +0.00 % | — | — | — | ⚠️ 1 |
