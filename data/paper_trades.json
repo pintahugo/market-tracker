@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-23T10:12:12.350232+02:00",
+  "updated_at": "2026-12-23T17:47:48.042084+02:00",
   "trades": [
     {
       "id": "2026-12-19-PYPL",
@@ -2184,6 +2184,56 @@
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-23-ULTA.md",
       "current_price": 610.84,
       "current_spy_price": 731.48,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-23",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    },
+    {
+      "id": "2026-12-23-ELV",
+      "date": "2026-12-23",
+      "ticker": "ELV",
+      "name": "Elevance Health, Inc.",
+      "currency": "USD",
+      "score": 100,
+      "entry_price": 384.97,
+      "spy_entry_price": 729.79,
+      "status": "active",
+      "report_filename": "2026-12-23-ELV.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-23-ELV.md",
+      "current_price": 384.97,
+      "current_spy_price": 729.79,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-23",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    },
+    {
+      "id": "2026-12-23-FDS",
+      "date": "2026-12-23",
+      "ticker": "FDS",
+      "name": "FactSet Research Systems Inc.",
+      "currency": "USD",
+      "score": 93,
+      "entry_price": 304.85,
+      "spy_entry_price": 729.79,
+      "status": "active",
+      "report_filename": "2026-12-23-FDS.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-23-FDS.md",
+      "current_price": 304.85,
+      "current_spy_price": 729.79,
       "return_pct": 0.0,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,

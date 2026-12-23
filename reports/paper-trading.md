@@ -1,18 +1,18 @@
 # 📈 Paper Trading -seuranta
 
-**Päivitetty:** 23.12.2026 klo 10:12 EET  
+**Päivitetty:** 23.12.2026 klo 17:47 EET  
 Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S&P 500 / `SPY`).
 
 ## Yhteenveto
 
 | Mittari | Arvo |
 | :--- | :--- |
-| Seurattuja hälytyksiä yhteensä | **84** |
-| Avoimet (active) | **84** |
+| Seurattuja hälytyksiä yhteensä | **86** |
+| Avoimet (active) | **86** |
 | Historialliset / päättyneet | **0** |
 | Osumaprosentti (tuotto > 0 %) | **1.2 %** |
 | Voittaa SPY:n (ylituotto > 0 %) | **1.2 %** |
-| Keskimääräinen tuotto | **-0.17 %** |
+| Keskimääräinen tuotto | **-0.16 %** |
 | SPY:n keskimääräinen tuotto | +0.00 % |
 | Keskimääräinen ylituotto vs. S&P 500 | **+0.00 %** |
 
@@ -45,6 +45,8 @@ Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S
 | 2026-12-23 | [RL](./2026-12-23-RL.md) | 93 | 377.34 | 377.34 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-23 | [TRV](./2026-12-23-TRV.md) | 100 | 383.74 | 383.74 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-23 | [ULTA](./2026-12-23-ULTA.md) | 93 | 610.84 | 610.84 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-23 | [ELV](./2026-12-23-ELV.md) | 100 | 384.97 | 384.97 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-23 | [FDS](./2026-12-23-FDS.md) | 93 | 304.85 | 304.85 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-22 | [KCR.HE](./2026-12-22-KCR.HE.md) | 93 | 30.40 | 30.40 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-22 | [PYPL](./2026-12-22-PYPL.md) | 100 | 55.43 | 55.43 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-22 | [WDAY](./2026-12-22-WDAY.md) | 91 | 165.43 | 165.43 | +0.00 % | +0.00 % | — | — | — | — |
