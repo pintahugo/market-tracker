@@ -1,14 +1,14 @@
 # 📈 Paper Trading -seuranta
 
-**Päivitetty:** 24.12.2026 klo 09:40 EET  
+**Päivitetty:** 24.12.2026 klo 17:09 EET  
 Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S&P 500 / `SPY`).
 
 ## Yhteenveto
 
 | Mittari | Arvo |
 | :--- | :--- |
-| Seurattuja hälytyksiä yhteensä | **127** |
-| Avoimet (active) | **127** |
+| Seurattuja hälytyksiä yhteensä | **129** |
+| Avoimet (active) | **129** |
 | Historialliset / päättyneet | **0** |
 | Osumaprosentti (tuotto > 0 %) | **0.8 %** |
 | Voittaa SPY:n (ylituotto > 0 %) | **0.8 %** |
@@ -61,6 +61,8 @@ Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S
 | 2026-12-24 | [1177.HK](./2026-12-24-1177.HK.md) | 92 | 6.29 | 6.29 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-24 | [2020.HK](./2026-12-24-2020.HK.md) | 100 | 79.80 | 79.80 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-24 | [6690.HK](./2026-12-24-6690.HK.md) | 100 | 22.46 | 22.46 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-24 | [AOS](./2026-12-24-AOS.md) | 93 | 61.48 | 61.48 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-24 | [DELL](./2026-12-24-DELL.md) | 90 | 371.70 | 371.70 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-23 | [KCR.HE](./2026-12-23-KCR.HE.md) | 93 | 31.26 | 31.26 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-23 | [PDD](./2026-12-23-PDD.md) | 100 | 89.33 | 89.33 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-23 | [PYPL](./2026-12-23-PYPL.md) | 100 | 55.62 | 55.62 | +0.00 % | +0.00 % | — | — | — | — |

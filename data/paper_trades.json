@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-24T09:40:15.537362+02:00",
+  "updated_at": "2026-12-24T17:09:20.126355+02:00",
   "trades": [
     {
       "id": "2026-12-19-PYPL",
@@ -3286,6 +3286,56 @@
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-24-6690.HK.md",
       "current_price": 22.46,
       "current_spy_price": 734.44,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-24",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    },
+    {
+      "id": "2026-12-24-AOS",
+      "date": "2026-12-24",
+      "ticker": "AOS",
+      "name": "A.O. Smith Corporation",
+      "currency": "USD",
+      "score": 93,
+      "entry_price": 61.48,
+      "spy_entry_price": 739.25,
+      "status": "active",
+      "report_filename": "2026-12-24-AOS.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-24-AOS.md",
+      "current_price": 61.48,
+      "current_spy_price": 739.25,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-24",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    },
+    {
+      "id": "2026-12-24-DELL",
+      "date": "2026-12-24",
+      "ticker": "DELL",
+      "name": "Dell Technologies Inc.",
+      "currency": "USD",
+      "score": 90,
+      "entry_price": 371.7,
+      "spy_entry_price": 739.25,
+      "status": "active",
+      "report_filename": "2026-12-24-DELL.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-24-DELL.md",
+      "current_price": 371.7,
+      "current_spy_price": 739.25,
       "return_pct": 0.0,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
