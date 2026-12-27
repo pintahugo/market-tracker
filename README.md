@@ -1,6 +1,6 @@
 # Hugo Pinta — Markkinadata & Osakeseurantatyökalu 📊
 
-> Tekijä: [Hugo Pinta](https://pintahugo.github.io/hugo-website/) – kauppatieteiden opiskelija (LUT-yliopisto, strateginen rahoitus). Lisää projekteja: [portfolio](https://pintahugo.github.io/hugo-website/) · [LinkedIn](https://www.linkedin.com/in/hugopinta)
+> Tekijä: [Hugo Pinta](https://pintahugo.github.io/) – kauppatieteiden opiskelija (LUT-yliopisto, strateginen rahoitus). Lisää projekteja: [portfolio](https://pintahugo.github.io/) · [LinkedIn](https://www.linkedin.com/in/hugopinta)
 
 Tämä on Pythonilla ja `uv`-työkalulla toteutettu rahoitus- ja osakeseurantatyökalu, joka hakee reaaliaikaiset markkinakurssit ja keskeiset valuaatiokertoimet.
 
