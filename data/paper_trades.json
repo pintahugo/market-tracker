@@ -6748,9 +6748,9 @@
       "status": "active",
       "report_filename": "2026-12-29-XYZ.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-29-XYZ.md",
-      "current_price": 74.8288,
+      "current_price": 74.4843,
       "current_spy_price": 738.58,
-      "return_pct": 0.0,
+      "return_pct": -0.46,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
       "last_updated_date": "2026-12-29",
@@ -6759,7 +6759,17 @@
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-29",
+          "score": 70,
+          "price": 74.4843,
+          "return_pct": -0.46,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-29-7269.T",
