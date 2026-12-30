@@ -170,12 +170,12 @@
       "status": "active",
       "report_filename": "2026-12-21-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-21-PDD.md",
-      "current_price": 87.61,
+      "current_price": 86.51,
       "current_spy_price": 727.39,
-      "return_pct": -1.43,
+      "return_pct": -2.67,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-22",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
@@ -187,6 +187,15 @@
           "score": 76,
           "price": 87.61,
           "return_pct": -1.43,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        },
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -2.67,
           "reasons": [
             "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
           ]
@@ -1719,18 +1728,28 @@
       "status": "active",
       "report_filename": "2026-12-22-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-22-PDD.md",
-      "current_price": 88.98,
+      "current_price": 86.51,
       "current_spy_price": 726.19,
-      "return_pct": 0.0,
+      "return_pct": -2.78,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-22",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -2.78,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-23-KCR.HE",
@@ -1769,18 +1788,28 @@
       "status": "active",
       "report_filename": "2026-12-23-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-23-PDD.md",
-      "current_price": 89.33,
+      "current_price": 86.51,
       "current_spy_price": 731.48,
-      "return_pct": 0.0,
+      "return_pct": -3.16,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-23",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -3.16,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-23-PYPL",
@@ -2722,18 +2751,28 @@
       "status": "active",
       "report_filename": "2026-12-24-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-24-PDD.md",
-      "current_price": 89.88,
+      "current_price": 86.51,
       "current_spy_price": 734.44,
-      "return_pct": 0.0,
+      "return_pct": -3.75,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-24",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -3.75,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-24-PYPL",
@@ -3472,18 +3511,28 @@
       "status": "active",
       "report_filename": "2026-12-24-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-24-AOS.md",
-      "current_price": 61.48,
+      "current_price": 61.12,
       "current_spy_price": 739.25,
-      "return_pct": 0.0,
+      "return_pct": -0.59,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-24",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.59,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-24-DELL",
@@ -3593,18 +3642,28 @@
       "status": "active",
       "report_filename": "2026-12-25-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-25-PDD.md",
-      "current_price": 90.13,
+      "current_price": 86.51,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -4.02,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-25",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -4.02,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-25-PYPL",
@@ -3668,18 +3727,28 @@
       "status": "active",
       "report_filename": "2026-12-25-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-25-AOS.md",
-      "current_price": 61.64,
+      "current_price": 61.12,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -0.84,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-25",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.84,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-25-ACN",
@@ -4393,18 +4462,28 @@
       "status": "active",
       "report_filename": "2026-12-26-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-26-PDD.md",
-      "current_price": 90.13,
+      "current_price": 86.51,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -4.02,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-26",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -4.02,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-26-PYPL",
@@ -4468,18 +4547,28 @@
       "status": "active",
       "report_filename": "2026-12-26-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-26-AOS.md",
-      "current_price": 61.64,
+      "current_price": 61.12,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -0.84,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-26",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.84,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-26-ACN",
@@ -5468,18 +5557,28 @@
       "status": "active",
       "report_filename": "2026-12-28-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-28-PDD.md",
-      "current_price": 88.49,
+      "current_price": 86.51,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -2.24,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-28",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -2.24,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-28-PYPL",
@@ -5543,18 +5642,28 @@
       "status": "active",
       "report_filename": "2026-12-28-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-28-AOS.md",
-      "current_price": 61.64,
+      "current_price": 61.12,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -0.84,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-28",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.84,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-28-ACN",
@@ -6143,18 +6252,28 @@
       "status": "active",
       "report_filename": "2026-12-29-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-29-PDD.md",
-      "current_price": 89.34,
+      "current_price": 86.51,
       "current_spy_price": 738.58,
-      "return_pct": 0.0,
+      "return_pct": -3.17,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-29",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -3.17,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-29-PYPL",
@@ -6218,18 +6337,28 @@
       "status": "active",
       "report_filename": "2026-12-29-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-29-AOS.md",
-      "current_price": 61.66,
+      "current_price": 61.12,
       "current_spy_price": 738.58,
-      "return_pct": 0.0,
+      "return_pct": -0.88,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-29",
+      "last_updated_date": "2026-12-30",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.88,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-29-ACN",
@@ -7562,9 +7691,9 @@
       "status": "active",
       "report_filename": "2026-12-30-PDD.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-30-PDD.md",
-      "current_price": 88.15,
+      "current_price": 86.51,
       "current_spy_price": 736.27,
-      "return_pct": 0.0,
+      "return_pct": -1.86,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
       "last_updated_date": "2026-12-30",
@@ -7573,7 +7702,17 @@
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 76,
+          "price": 86.51,
+          "return_pct": -1.86,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-30-PYPL",
@@ -7637,9 +7776,9 @@
       "status": "active",
       "report_filename": "2026-12-30-AOS.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-30-AOS.md",
-      "current_price": 61.72,
+      "current_price": 61.12,
       "current_spy_price": 736.27,
-      "return_pct": 0.0,
+      "return_pct": -0.97,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
       "last_updated_date": "2026-12-30",
@@ -7648,7 +7787,17 @@
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-30",
+          "score": 73,
+          "price": 61.12,
+          "return_pct": -0.97,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-30-ACN",
