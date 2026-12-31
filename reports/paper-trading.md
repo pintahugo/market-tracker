@@ -1,14 +1,14 @@
 # 📈 Paper Trading -seuranta
 
-**Päivitetty:** 31.12.2026 klo 04:58 EET  
+**Päivitetty:** 31.12.2026 klo 19:57 EET  
 Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S&P 500 / `SPY`).
 
 ## Yhteenveto
 
 | Mittari | Arvo |
 | :--- | :--- |
-| Seurattuja hälytyksiä yhteensä | **353** |
-| Avoimet (active) | **353** |
+| Seurattuja hälytyksiä yhteensä | **354** |
+| Avoimet (active) | **354** |
 | Historialliset / päättyneet | **0** |
 | Osumaprosentti (tuotto > 0 %) | **0.3 %** |
 | Voittaa SPY:n (ylituotto > 0 %) | **0.3 %** |
@@ -59,6 +59,7 @@ Automaattinen seuranta kaikille ≥ 90/100 ostohälytyksille (vertailuindeksi: S
 | 2026-12-31 | [2615.TW](./2026-12-31-2615.TW.md) | 100 | 105.00 | 105.00 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-31 | [086280.KS](./2026-12-31-086280.KS.md) | 100 | 228500.00 | 228500.00 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-31 | [028050.KS](./2026-12-31-028050.KS.md) | 90 | 68100.00 | 68100.00 | +0.00 % | +0.00 % | — | — | — | — |
+| 2026-12-31 | [AIZ](./2026-12-31-AIZ.md) | 93 | 302.41 | 302.41 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-30 | [7269.T](./2026-12-30-7269.T.md) | 100 | 2227.50 | 2227.50 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-30 | [1963.T](./2026-12-30-1963.T.md) | 93 | 2352.00 | 2352.00 | +0.00 % | +0.00 % | — | — | — | — |
 | 2026-12-30 | [6902.T](./2026-12-30-6902.T.md) | 91 | 2118.00 | 2118.00 | +0.00 % | +0.00 % | — | — | — | — |

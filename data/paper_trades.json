@@ -1,5 +1,5 @@
 {
-  "updated_at": "2026-12-31T04:58:45.730621+02:00",
+  "updated_at": "2026-12-31T19:57:00.896593+02:00",
   "trades": [
     {
       "id": "2026-12-19-PYPL",
@@ -9592,6 +9592,31 @@
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-31-028050.KS.md",
       "current_price": 68100.0,
       "current_spy_price": 729.61,
+      "return_pct": 0.0,
+      "spy_return_pct": 0.0,
+      "alpha_pct": 0.0,
+      "last_updated_date": "2026-12-31",
+      "milestones": {
+        "7d": null,
+        "30d": null,
+        "90d": null
+      },
+      "warnings": []
+    },
+    {
+      "id": "2026-12-31-AIZ",
+      "date": "2026-12-31",
+      "ticker": "AIZ",
+      "name": "Assurant, Inc.",
+      "currency": "USD",
+      "score": 93,
+      "entry_price": 302.41,
+      "spy_entry_price": 719.45,
+      "status": "active",
+      "report_filename": "2026-12-31-AIZ.md",
+      "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-31-AIZ.md",
+      "current_price": 302.41,
+      "current_spy_price": 719.45,
       "return_pct": 0.0,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
