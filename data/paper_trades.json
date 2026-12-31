@@ -3960,18 +3960,28 @@
       "status": "active",
       "report_filename": "2026-12-25-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-25-AIG.md",
-      "current_price": 77.43,
+      "current_price": 76.59,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -1.08,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-25",
+      "last_updated_date": "2026-12-31",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -1.08,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-25-APA",
@@ -4808,18 +4818,28 @@
       "status": "active",
       "report_filename": "2026-12-26-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-26-AIG.md",
-      "current_price": 77.43,
+      "current_price": 76.59,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -1.08,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-26",
+      "last_updated_date": "2026-12-31",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -1.08,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-26-APA",
@@ -5931,18 +5951,28 @@
       "status": "active",
       "report_filename": "2026-12-28-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-28-AIG.md",
-      "current_price": 77.43,
+      "current_price": 76.59,
       "current_spy_price": 740.23,
-      "return_pct": 0.0,
+      "return_pct": -1.08,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-28",
+      "last_updated_date": "2026-12-31",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -1.08,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-28-APA",
@@ -6654,18 +6684,28 @@
       "status": "active",
       "report_filename": "2026-12-29-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-29-AIG.md",
-      "current_price": 77.83,
+      "current_price": 76.59,
       "current_spy_price": 738.58,
-      "return_pct": 0.0,
+      "return_pct": -1.59,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-29",
+      "last_updated_date": "2026-12-31",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -1.59,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-29-APA",
@@ -8130,18 +8170,28 @@
       "status": "active",
       "report_filename": "2026-12-30-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-30-AIG.md",
-      "current_price": 77.62,
+      "current_price": 76.59,
       "current_spy_price": 736.27,
-      "return_pct": 0.0,
+      "return_pct": -1.33,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
-      "last_updated_date": "2026-12-30",
+      "last_updated_date": "2026-12-31",
       "milestones": {
         "7d": null,
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -1.33,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-30-APA",
@@ -8765,9 +8815,9 @@
       "status": "active",
       "report_filename": "2026-12-31-AIG.md",
       "report_url": "https://github.com/pintahugo/market-tracker/blob/main/reports/2026-12-31-AIG.md",
-      "current_price": 77.29,
+      "current_price": 76.59,
       "current_spy_price": 729.61,
-      "return_pct": 0.0,
+      "return_pct": -0.91,
       "spy_return_pct": 0.0,
       "alpha_pct": 0.0,
       "last_updated_date": "2026-12-31",
@@ -8776,7 +8826,17 @@
         "30d": null,
         "90d": null
       },
-      "warnings": []
+      "warnings": [
+        {
+          "date": "2026-12-31",
+          "score": 80,
+          "price": 76.59,
+          "return_pct": -0.91,
+          "reasons": [
+            "Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin"
+          ]
+        }
+      ]
     },
     {
       "id": "2026-12-31-APA",
