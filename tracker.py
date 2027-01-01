@@ -18,8 +18,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from email.header import Header
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Callable, Iterable, Optional
+from urllib.parse import quote_plus
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 import requests
 
@@ -120,6 +123,8 @@ class StockMetrics:
     sma200: Optional[float] = None
     industry: Optional[str] = None
     next_earnings_date: Optional[str] = None
+    revenue_growth_pct: Optional[float] = None
+    earnings_growth_pct: Optional[float] = None
 
 
 @dataclass
@@ -718,6 +723,8 @@ def stock_to_metrics(item: dict, static: Optional[dict] = None) -> StockMetrics:
         sma200=_safe_float(item.get("sma200")),
         industry=item.get("industry"),
         next_earnings_date=item.get("next_earnings_date"),
+        revenue_growth_pct=_safe_float(item.get("revenue_growth_pct")),
+        earnings_growth_pct=_safe_float(item.get("earnings_growth_pct")),
     )
 
 
@@ -945,6 +952,16 @@ def _compute_fundamentals_from_info(info: dict, ticker, fetch_statements: bool =
         "sector": info.get("sector"),
         "industry": info.get("industry"),
         "next_earnings_date": _extract_next_earnings_date(info, ticker if fetch_statements else None),
+        "revenue_growth_pct": (
+            round(_safe_float(info.get("revenueGrowth")) * 100.0, 1)
+            if _safe_float(info.get("revenueGrowth")) is not None
+            else None
+        ),
+        "earnings_growth_pct": (
+            round(_safe_float(info.get("earningsGrowth")) * 100.0, 1)
+            if _safe_float(info.get("earningsGrowth")) is not None
+            else None
+        ),
     }
 
 
@@ -1007,6 +1024,8 @@ def fetch_stock_data(symbol):
         "sector": fund["sector"],
         "industry": fund["industry"],
         "next_earnings_date": fund["next_earnings_date"],
+        "revenue_growth_pct": fund["revenue_growth_pct"],
+        "earnings_growth_pct": fund["earnings_growth_pct"],
     }
 
 def print_rich_table(stock_items):
@@ -1237,21 +1256,152 @@ def export_markdown_report(stock_items, filename="markkinakatsaus.md"):
     print(f"✅ Markkinakatsaus tallennettu tiedostoon: {filename}")
 
 
-def fetch_stock_news(symbol, max_items=2):
-    """Hakee viimeisimmät uutisotsikot yfinancesta tietylle osakkeelle."""
+def _fetch_google_news_rss_items(symbol: str, max_items: int = 3) -> list[dict]:
+    """Varauutislähde (Google News RSS, stdlib XML-jäsennys) jos Yahoo Financen uutisrajapinta ei vastaa."""
+    sym = (symbol or "").strip().upper()
+    if not sym:
+        return []
+    is_fi = sym.endswith(".HE")
+    query = sym[:-3] if is_fi else f"{sym} stock"
+    locale = "hl=fi&gl=FI&ceid=FI:fi" if is_fi else "hl=en-US&gl=US&ceid=US:en"
+    rss_url = f"https://news.google.com/rss/search?q={quote_plus(query)}&{locale}"
+    try:
+        resp = requests.get(rss_url, timeout=8)
+        if resp.status_code != 200 or not resp.text:
+            return []
+        root = ET.fromstring(resp.text)
+        items: list[dict] = []
+        for elem in root.findall("./channel/item"):
+            if len(items) >= max_items:
+                break
+            title = (elem.findtext("title") or "").strip()
+            if not title:
+                continue
+            link = (elem.findtext("link") or "").strip()
+            pub_raw = (elem.findtext("pubDate") or "").strip()
+            pub_txt = ""
+            if pub_raw:
+                try:
+                    pub_txt = parsedate_to_datetime(pub_raw).astimezone(LOCAL_TZ).strftime("%d.%m.%Y")
+                except (TypeError, ValueError, OverflowError):
+                    pub_txt = ""
+            items.append({"title": title, "url": link, "published": pub_txt})
+        return items
+    except Exception:
+        return []
+
+
+def fetch_stock_news_items(symbol: str, max_items: int = 3) -> list[dict]:
+    """Hakee tuoreimmat uutisartikkelit (yfinance ensisijainen, Google News RSS varalähteenä)."""
+    items: list[dict] = []
     try:
         import yfinance as yf
         ticker = yf.Ticker(symbol)
         news = ticker.news or []
-        headlines = []
-        for article in news[:max_items]:
-            content = article.get("content", {})
-            title = content.get("title") or article.get("title", "")
-            if title:
-                headlines.append(title)
-        return headlines
+        for article in news:
+            if len(items) >= max_items:
+                break
+            content = article.get("content") if isinstance(article.get("content"), dict) else {}
+            title = (content.get("title") or article.get("title") or "").strip()
+            if not title:
+                continue
+            url = (
+                (content.get("canonicalUrl") or {}).get("url")
+                or (content.get("clickThroughUrl") or {}).get("url")
+                or article.get("link")
+                or ""
+            )
+            pub_raw = content.get("pubDate") or article.get("providerPublishTime")
+            pub_txt = ""
+            if isinstance(pub_raw, (int, float)) and pub_raw > 0:
+                try:
+                    pub_txt = datetime.fromtimestamp(pub_raw, tz=LOCAL_TZ).strftime("%d.%m.%Y")
+                except (OSError, OverflowError, ValueError):
+                    pub_txt = ""
+            elif isinstance(pub_raw, str) and len(pub_raw) >= 10:
+                try:
+                    pub_txt = date.fromisoformat(pub_raw[:10]).strftime("%d.%m.%Y")
+                except ValueError:
+                    pub_txt = ""
+            items.append({"title": title, "url": str(url).strip(), "published": pub_txt})
     except Exception:
-        return []
+        items = []
+
+    if items:
+        return items
+    return _fetch_google_news_rss_items(symbol, max_items=max_items)
+
+
+def fetch_stock_news(symbol, max_items=2):
+    """Hakee viimeisimmät uutisotsikot yfinancesta tietylle osakkeelle."""
+    return [item["title"] for item in fetch_stock_news_items(symbol, max_items=max_items)]
+
+
+def _target_upside_pct(m: StockMetrics) -> Optional[float]:
+    if m.target_price is not None and m.price is not None and m.price > 0 and m.target_price > 0:
+        return ((m.target_price - m.price) / m.price) * 100.0
+    return None
+
+
+def build_timely_buy_thesis(m: StockMetrics, ev: BuyEvaluation) -> str:
+    """Rakentaa tiiviin, tarkkoihin ajankohtaisiin tunnuslukuihin perustuvan ostoargumentin."""
+    parts: list[str] = []
+    if m.pe_forward is not None and m.pe_forward > 0:
+        parts.append(f"Fwd P/E {m.pe_forward:.1f}")
+    if m.ev_to_gross_profit is not None and m.ev_to_gross_profit > 0:
+        parts.append(f"EV/GP {m.ev_to_gross_profit:.1f}x")
+    if m.roic_pct is not None:
+        parts.append(f"ROIC {m.roic_pct:.0f} %")
+    elif m.roe_pct is not None:
+        parts.append(f"ROE {m.roe_pct:.0f} %")
+    if m.revenue_growth_pct is not None:
+        parts.append(f"LV {m.revenue_growth_pct:+.0f} %")
+    if m.net_debt_to_ebitda is not None:
+        parts.append(f"Velka {m.net_debt_to_ebitda:.1f}x")
+    upside = _target_upside_pct(m)
+    if upside is not None:
+        rec_short, _ = map_recommendation(m.recommendation)
+        if rec_short != "N/A":
+            parts.append(f"{rec_short} ({upside:+.0f} %)")
+        else:
+            parts.append(f"Tav. {upside:+.0f} %")
+    elif m.pct_below_52w_high is not None and m.pct_below_52w_high < 0:
+        parts.append(f"{m.pct_below_52w_high:.0f} % huipusta")
+    if parts:
+        return " | ".join(parts[:6])
+    return " | ".join(ev.reasons) if ev.reasons else "Vahvat perustekijät"
+
+
+def build_timely_catalyst_line(
+    m: StockMetrics,
+    news_items: Optional[list[dict]],
+    stock_session_label: str,
+    stock_thin: bool,
+    now_local: Optional[datetime] = None,
+) -> str:
+    """Tiivistää tuoreimman uutisen, tulosjulkistuspäivän ja sessiotilan yhdelle riville."""
+    _, now_dt = _local_today_and_now(now_local)
+    segs: list[str] = []
+    if news_items:
+        top = news_items[0]
+        title = str(top.get("title", "")).strip()
+        if title:
+            short_title = (title[:72] + "…") if len(title) > 73 else title
+            pub = top.get("published")
+            segs.append(f"Uutinen ({pub}): {short_title}" if pub else f"Uutinen: {short_title}")
+    if m.next_earnings_date:
+        try:
+            ed = date.fromisoformat(str(m.next_earnings_date)[:10])
+            days = (ed - now_dt.date()).days
+            if days >= 0:
+                segs.append(f"Tulos {ed.strftime('%d.%m.')} ({days} pv)")
+        except ValueError:
+            pass
+    if stock_thin:
+        segs.append("ohut likviditeetti")
+    elif not segs:
+        segs.append(stock_session_label)
+    return " | ".join(segs)
 
 
 def _format_coverage_pct(pct: float) -> str:
@@ -1457,6 +1607,7 @@ def generate_buy_report_markdown(
     thin_liquidity: bool,
     now_local: Optional[datetime] = None,
     market_context: Optional[MarketContext] = None,
+    news_items: Optional[list[dict]] = None,
 ) -> str:
     """Rakentaa selkeän ja mobiiliystävällisen Markdown-ostoraportin 90+ signaalille."""
     _, now_dt = _local_today_and_now(now_local)
@@ -1548,6 +1699,37 @@ def generate_buy_report_markdown(
 
     lines.extend([
         "",
+        "## Ajankohtaiset uutiset ja kasvu",
+        "",
+    ])
+    growth_bits: list[str] = []
+    if m.revenue_growth_pct is not None:
+        growth_bits.append(f"**Liikevaihdon kasvu:** {m.revenue_growth_pct:+.1f} %")
+    if m.earnings_growth_pct is not None:
+        growth_bits.append(f"**Tuloskasvu:** {m.earnings_growth_pct:+.1f} %")
+    upside_val = _target_upside_pct(m)
+    if upside_val is not None:
+        growth_bits.append(f"**Analyytikkojen nousuvara:** {upside_val:+.1f} %")
+    if growth_bits:
+        lines.append(" | ".join(growth_bits))
+        lines.append("")
+    if news_items:
+        for item in news_items[:3]:
+            n_title = str(item.get("title", "")).strip()
+            if not n_title:
+                continue
+            n_url = str(item.get("url", "")).strip()
+            n_pub = str(item.get("published", "")).strip()
+            prefix = f"({n_pub}) " if n_pub else ""
+            if n_url:
+                lines.append(f"- {prefix}[{n_title}]({n_url})")
+            else:
+                lines.append(f"- {prefix}{n_title}")
+    else:
+        lines.append("*Tuoreita uutisotsikoita ei ollut saatavilla raportin luontihetkellä.*")
+
+    lines.extend([
+        "",
         "## Keskeiset riskit ja huomioitavat asiat",
         "",
     ])
@@ -1582,6 +1764,7 @@ def write_buy_report(
     reports_dir: Path = REPORTS_DIR,
     now_local: Optional[datetime] = None,
     market_context: Optional[MarketContext] = None,
+    news_items: Optional[list[dict]] = None,
 ) -> Path:
     """Kirjoittaa 90+ ostoraportin reports/-kansioon ja palauttaa tiedostopolun."""
     reports_dir.mkdir(parents=True, exist_ok=True)
@@ -1593,6 +1776,7 @@ def write_buy_report(
         thin_liquidity,
         now_local,
         market_context=market_context,
+        news_items=news_items,
     )
     target.write_text(content, encoding="utf-8")
     return target
@@ -1831,6 +2015,7 @@ def run_automatic_bot(
     skip_sell_consensus: bool = False,
     use_sticky_evening_digest: bool = False,
     nordnet_hours_only: bool = False,
+    news_fetcher_fn: Optional[Callable[[str, int], list[dict]]] = None,
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
@@ -1932,19 +2117,28 @@ def run_automatic_bot(
         pending_alerts.append((alert_m, alert_ev, stock_session_label, stock_thin))
 
     written_reports: dict[str, Path] = {}
+    news_by_ticker: dict[str, list[dict]] = {}
     published = False
     if pending_alerts:
         files_to_publish: list[Path] = []
         contexts_by_ticker: dict[str, Optional[MarketContext]] = {}
+        for alert_m, _, _, _ in pending_alerts:
+            sym_u = alert_m.ticker.strip().upper()
+            if news_fetcher_fn is not None:
+                try:
+                    news_by_ticker[sym_u] = news_fetcher_fn(sym_u, 3) or []
+                except Exception:
+                    news_by_ticker[sym_u] = []
         if reports_dir is not None:
             for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
+                sym_u = alert_m.ticker.strip().upper()
                 ctx: Optional[MarketContext] = None
                 if market_context_fn is not None:
                     try:
                         ctx = market_context_fn(alert_m)
                     except Exception:
                         ctx = None
-                contexts_by_ticker[alert_m.ticker.strip().upper()] = ctx
+                contexts_by_ticker[sym_u] = ctx
                 rpath = write_buy_report(
                     alert_m,
                     alert_ev,
@@ -1953,8 +2147,9 @@ def run_automatic_bot(
                     reports_dir=reports_dir,
                     now_local=current_local,
                     market_context=ctx,
+                    news_items=news_by_ticker.get(sym_u),
                 )
-                written_reports[alert_m.ticker.strip().upper()] = rpath
+                written_reports[sym_u] = rpath
                 files_to_publish.append(rpath)
 
         if paper_store is not None and paper_trades_path is not None:
@@ -1992,17 +2187,24 @@ def run_automatic_bot(
 
     alerts_sent = 0
     for alert_m, alert_ev, stock_session_label, stock_thin in pending_alerts:
-        reasons_txt = " | ".join(alert_ev.reasons) if alert_ev.reasons else "Vahvat perustekijät"
-        session_txt = stock_session_label
-        if stock_thin and "ohut likviditeetti" not in stock_session_label.lower():
-            session_txt += " | Ohut likviditeetti"
+        sym_u = alert_m.ticker.strip().upper()
+        thesis_txt = build_timely_buy_thesis(alert_m, alert_ev)
+        catalyst_txt = build_timely_catalyst_line(
+            alert_m,
+            news_by_ticker.get(sym_u),
+            stock_session_label,
+            stock_thin,
+            now_local=current_local,
+        )
+        curr_sym = "€" if str(alert_m.currency or "").upper() == "EUR" else ("$" if str(alert_m.currency or "").upper() == "USD" else (alert_m.currency or ""))
+        price_disp = f"{alert_m.price:.2f} {curr_sym}".strip()
 
-        rpath = written_reports.get(alert_m.ticker.strip().upper())
+        rpath = written_reports.get(sym_u)
         report_url: Optional[str] = None
         alert_lines = [
-            f"{alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %)",
-            f"Hinta: {alert_m.price:.2f} ({alert_m.change_pct:+.2f} %) | {session_txt}",
-            f"Syyt: {reasons_txt}",
+            f"{alert_m.name} ({alert_m.ticker}) — {alert_ev.score}/100 p (data {alert_ev.data_coverage_pct:.0f} %) | {price_disp} ({alert_m.change_pct:+.1f} %)",
+            f"Syyt: {thesis_txt}",
+            f"Nyt: {catalyst_txt}",
         ]
         if rpath is not None:
             if published:
@@ -2194,19 +2396,22 @@ def run_automatic_bot(
                     branch=report_branch,
                 )
 
-        top_sorted = sorted(evaluated, key=lambda pair: pair[1].score, reverse=True)
+        top_sorted = sorted(evaluated, key=lambda pair: _buy_candidate_sort_key(pair[0], pair[1]), reverse=True)
         lines = [f"Iltakatsaus ({session_label}, {len(evaluated)} osaketta)"]
         if not top_sorted:
             lines.append("Ei seurattavia osakkeita.")
         else:
             top1_m, top1_ev = top_sorted[0]
+            top1_thesis = build_timely_buy_thesis(top1_m, top1_ev)
             lines.append(
-                f"- {top1_m.ticker}: {top1_ev.signal} ({top1_ev.score}/100) | "
-                f"{top1_m.price:.2f} ({top1_m.change_pct:+.1f} %)"
+                f"- {top1_m.ticker}: {top1_ev.signal} ({top1_ev.score}/100) | {top1_thesis}"
             )
             if len(top_sorted) >= 2:
-                runners = ", ".join(f"{m.ticker} {ev.score}/100" for m, ev in top_sorted[1:4])
-                lines.append(f"Kärki: {runners}")
+                runner_parts = []
+                for m, ev in top_sorted[1:4]:
+                    pe_bit = f", P/E {m.pe_forward:.1f}" if (m.pe_forward is not None and m.pe_forward > 0) else ""
+                    runner_parts.append(f"{m.ticker} {ev.score}/100{pe_bit}")
+                lines.append(f"Kärki: {', '.join(runner_parts)}")
         if paper_summary_url:
             lines.append(f"📈 Paper trading: {paper_summary_url}")
 
@@ -2536,6 +2741,8 @@ def build_metrics_from_cache_and_price(
         sma200=sma200,
         industry=entry.get("industry"),
         next_earnings_date=entry.get("next_earnings_date"),
+        revenue_growth_pct=_safe_float(entry.get("revenue_growth_pct")),
+        earnings_growth_pct=_safe_float(entry.get("earnings_growth_pct")),
     )
 
 
@@ -2895,6 +3102,7 @@ def main():
             skip_sell_consensus=True,
             use_sticky_evening_digest=True,
             nordnet_hours_only=nordnet_mode,
+            news_fetcher_fn=fetch_stock_news_items,
         )
         return
 

@@ -2393,5 +2393,146 @@ class TestNordnetAndAlertQuality(unittest.TestCase):
                 self.assertIn("98.50", mock_send.call_args.kwargs["body"])
 
 
+class TestTimelyBuySummaries(unittest.TestCase):
+    def test_build_timely_buy_thesis_and_catalyst_line_with_news_and_growth(self):
+        m = StockMetrics(
+            ticker="PYPL",
+            name="PayPal Holdings",
+            price=55.0,
+            change_pct=1.4,
+            pe_current=10.5,
+            pe_forward=9.4,
+            ev_to_gross_profit=3.6,
+            roic_pct=28.2,
+            net_debt_to_ebitda=0.6,
+            fcf_positive=True,
+            pct_below_52w_high=-12.0,
+            above_sma200=True,
+            target_price=68.75,
+            recommendation="buy",
+            revenue_growth_pct=8.4,
+            earnings_growth_pct=14.2,
+            next_earnings_date="2027-01-15",
+            currency="USD",
+        )
+        ev = evaluate_buy_opportunity(m)
+        thesis = tracker.build_timely_buy_thesis(m, ev)
+        self.assertIn("Fwd P/E 9.4", thesis)
+        self.assertIn("EV/GP 3.6x", thesis)
+        self.assertIn("ROIC 28 %", thesis)
+        self.assertIn("LV +8 %", thesis)
+        self.assertIn("Velka 0.6x", thesis)
+        self.assertIn("OSTA (+25 %)", thesis)
+
+        news = [{"title": "PayPal launches expanded checkout deal with major retailer", "url": "https://example.com/news", "published": "01.01.2027"}]
+        cat = tracker.build_timely_catalyst_line(
+            m, news, "USA pääsessio", True, now_local=datetime(2027, 1, 1, 18, 0, tzinfo=LOCAL_TZ)
+        )
+        self.assertIn("Uutinen (01.01.2027): PayPal launches expanded checkout", cat)
+        self.assertIn("Tulos 15.01. (14 pv)", cat)
+        self.assertIn("ohut likviditeetti", cat)
+
+    def test_fetch_stock_news_items_handles_yfinance_v1_and_legacy_shapes(self):
+        fake_ticker = MagicMock()
+        fake_ticker.news = [
+            {
+                "content": {
+                    "title": "V1 Headline",
+                    "canonicalUrl": {"url": "https://finance.yahoo.com/v1"},
+                    "pubDate": "2027-01-01T10:00:00Z",
+                }
+            },
+            {
+                "title": "Legacy Headline",
+                "link": "https://finance.yahoo.com/legacy",
+                "providerPublishTime": 1767225600,
+            },
+        ]
+        with patch("yfinance.Ticker", return_value=fake_ticker):
+            items = tracker.fetch_stock_news_items("PYPL", max_items=3)
+        self.assertEqual(len(items), 2)
+        self.assertEqual(items[0]["title"], "V1 Headline")
+        self.assertEqual(items[0]["url"], "https://finance.yahoo.com/v1")
+        self.assertEqual(items[0]["published"], "01.01.2027")
+        self.assertEqual(items[1]["title"], "Legacy Headline")
+        self.assertEqual(items[1]["url"], "https://finance.yahoo.com/legacy")
+
+        mock_rss = MagicMock()
+        mock_rss.status_code = 200
+        mock_rss.text = (
+            '<?xml version="1.0" encoding="UTF-8"?><rss><channel><item>'
+            "<title>PayPal RSS Headline</title>"
+            "<link>https://news.google.com/rss/1</link>"
+            "<pubDate>Fri, 01 Jan 2027 08:00:00 GMT</pubDate>"
+            "</item></channel></rss>"
+        )
+        with patch("yfinance.Ticker", side_effect=RuntimeError("boom")), patch.object(
+            tracker.requests, "get", return_value=mock_rss
+        ):
+            rss_items = tracker.fetch_stock_news_items("PYPL", max_items=2)
+        self.assertEqual(len(rss_items), 1)
+        self.assertEqual(rss_items[0]["title"], "PayPal RSS Headline")
+        self.assertEqual(rss_items[0]["url"], "https://news.google.com/rss/1")
+        self.assertEqual(rss_items[0]["published"], "01.01.2027")
+
+        with patch("yfinance.Ticker", side_effect=RuntimeError("boom")), patch.object(
+            tracker.requests, "get", side_effect=RuntimeError("rss down")
+        ):
+            self.assertEqual(tracker.fetch_stock_news_items("PYPL"), [])
+
+    def test_run_automatic_bot_4line_alert_contains_live_news_and_growth(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            reports_dir = base / "reports"
+            stock = StockMetrics(
+                ticker="PYPL",
+                name="PayPal Holdings",
+                price=55.0,
+                change_pct=1.4,
+                pe_current=10.5,
+                pe_forward=9.4,
+                ev_to_gross_profit=3.6,
+                roic_pct=28.2,
+                net_debt_to_ebitda=0.6,
+                fcf_positive=True,
+                pct_below_52w_high=-12.0,
+                above_sma200=True,
+                target_price=68.75,
+                recommendation="buy",
+                revenue_growth_pct=8.4,
+                earnings_growth_pct=14.2,
+                next_earnings_date="2027-01-15",
+                currency="USD",
+            )
+            fake_news = [
+                {"title": "PayPal raises full-year margin guidance", "url": "https://example.com/1", "published": "01.01.2027"}
+            ]
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[stock],
+                    now_local=datetime(2027, 1, 4, 18, 0, tzinfo=LOCAL_TZ),
+                    history_path=base / "h.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    news_fetcher_fn=lambda sym, max_items=3: fake_news,
+                    nordnet_only=True,
+                    nordnet_hours_only=True,
+                )
+            self.assertEqual(mock_send.call_count, 1)
+            body = mock_send.call_args.kwargs["body"]
+            self.assertLessEqual(len(body.splitlines()), 4)
+            self.assertIn("data 88 %", body)
+            self.assertIn("Fwd P/E 9.4", body)
+            self.assertIn("OSTA (+25 %)", body)
+            self.assertIn("PayPal raises full-year margin guidance", body)
+
+            report_md = (reports_dir / "2027-01-04-PYPL.md").read_text(encoding="utf-8")
+            self.assertIn("## Ajankohtaiset uutiset ja kasvu", report_md)
+            self.assertIn("**Liikevaihdon kasvu:** +8.4 %", report_md)
+            self.assertIn("**Tuloskasvu:** +14.2 %", report_md)
+            self.assertIn("[PayPal raises full-year margin guidance](https://example.com/1)", report_md)
+
+
 if __name__ == "__main__":
     unittest.main()
