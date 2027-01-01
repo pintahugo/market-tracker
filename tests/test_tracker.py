@@ -1350,7 +1350,7 @@ class TestBuyReports(unittest.TestCase):
             hist_path = Path(tmpdir) / "alert_history.json"
             reports_dir = Path(tmpdir) / "reports"
             stock = self._kalmar_like()
-            dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            dt = datetime(2026, 12, 8, 14, 0, tzinfo=LOCAL_TZ)
             call_order = []
 
             def fake_publish(paths):
@@ -1387,7 +1387,7 @@ class TestBuyReports(unittest.TestCase):
             hist_path = Path(tmpdir) / "alert_history.json"
             reports_dir = Path(tmpdir) / "reports"
             stock = self._kalmar_like()
-            dt = datetime(2026, 12, 8, 19, 0, tzinfo=LOCAL_TZ)
+            dt = datetime(2026, 12, 8, 14, 0, tzinfo=LOCAL_TZ)
 
             with patch.object(tracker, "send_ntfy_message") as mock_send:
                 run_automatic_bot(
@@ -1972,6 +1972,352 @@ class TestPaperTradingAndExitWarnings(unittest.TestCase):
                 self.assertTrue(call.kwargs["click_url"].startswith("https://github.com/"))
                 for forbidden in ("## Markkinaympäristö", "tarkistuslista", "Google News", "Osumaprosentti", "Puuttuu:"):
                     self.assertNotIn(forbidden, body)
+
+
+class TestNordnetAndAlertQuality(unittest.TestCase):
+    def _strong_nordnet(
+        self,
+        ticker: str,
+        price: float = 100.0,
+        pe_forward: float = 12.0,
+        roic_pct: float = 25.0,
+        recommendation: str = "buy",
+    ) -> StockMetrics:
+        return StockMetrics(
+            ticker=ticker,
+            name=f"{ticker} Corp",
+            price=price,
+            change_pct=0.8,
+            pe_current=11.0,
+            pe_forward=pe_forward,
+            pe_hist_avg=16.0,
+            roe_pct=25.0,
+            roic_pct=roic_pct,
+            ev_to_gross_profit=6.0,
+            net_debt_to_ebitda=0.4,
+            fcf_positive=True,
+            pct_below_52w_high=-15.0,
+            above_sma200=True,
+            sma200=90.0,
+            currency="EUR" if ticker.endswith(".HE") else "USD",
+            recommendation=recommendation,
+        )
+
+    def test_is_nordnet_tradable_and_canonical_company_key(self):
+        for ok in ("MSFT", "BRK-B", "TSM", "ASML", "PDD", "KCR.HE", "TELIA.ST", "NOVO-B.CO", "EQNR.OL", "SAP.DE", "BP.L", "MC.PA", "SHOP.TO"):
+            self.assertTrue(universe.is_nordnet_tradable(ok), f"Expected tradable: {ok}")
+        for blocked in ("7269.T", "0291.HK", "005930.KS", "2330.TW", "D05.SI", "600519.SS", "RELIANCE.NS", "BHP.AX", ""):
+            self.assertFalse(universe.is_nordnet_tradable(blocked), f"Expected blocked: {blocked}")
+
+        self.assertEqual(universe.canonical_company_key("FOX"), universe.canonical_company_key("FOXA"))
+        self.assertEqual(universe.canonical_company_key("GOOG"), universe.canonical_company_key("GOOGL"))
+        self.assertEqual(universe.canonical_company_key("NWS"), universe.canonical_company_key("NWSA"))
+        self.assertEqual(tracker.parse_universe_arg("nordnet"), (True, universe.NORDNET_INDICES))
+
+    def test_format_dividend_does_not_inflate_small_percent(self):
+        self.assertEqual(tracker.format_dividend(0.07), "0.07 %")
+        self.assertEqual(tracker.format_dividend(0.10), "0.10 %")
+        self.assertEqual(tracker.format_dividend(3.09), "3.09 %")
+        self.assertEqual(tracker.format_dividend(0.0), "0.00 %")
+        self.assertEqual(tracker.format_dividend(None), "N/A")
+
+    def test_european_sessions_holidays_and_nordnet_us_hours(self):
+        # Helsinki auki arkipäivänä 12:00 EET, kiinni yöllä 01:04 EET
+        lbl, is_open, thin = get_stock_session_info("KCR.HE", datetime(2026, 12, 8, 12, 0, tzinfo=LOCAL_TZ))
+        self.assertIn("Helsinki pääsessio", lbl)
+        self.assertTrue(is_open)
+        self.assertFalse(thin)
+
+        lbl_n, open_n, _ = get_stock_session_info("KCR.HE", datetime(2026, 12, 8, 1, 4, tzinfo=LOCAL_TZ))
+        self.assertIn("kiinni", lbl_n)
+        self.assertFalse(open_n)
+
+        # Joulupäivä & uudenvuodenpäivä kiinni
+        for dt in (
+            datetime(2026, 12, 25, 12, 0, tzinfo=LOCAL_TZ),
+            datetime(2027, 1, 1, 12, 0, tzinfo=LOCAL_TZ),
+        ):
+            lbl_h, open_h, _ = get_stock_session_info("KCR.HE", dt)
+            self.assertIn("pyhäpäivä", lbl_h)
+            self.assertFalse(open_h)
+
+        # Tukholma auki 11:00 EET (= 10:00 CET)
+        lbl_st, open_st, _ = get_stock_session_info("TELIA.ST", datetime(2026, 12, 8, 11, 0, tzinfo=LOCAL_TZ))
+        self.assertIn("Tukholma pääsessio", lbl_st)
+        self.assertTrue(open_st)
+
+        # Nordnet USA: pre-market (12:00 EET = 05:00 ET) ja pääsessio (18:00 EET = 11:00 ET) OK;
+        # after-hours (01:00 EET), yökauppa (04:00 EET) ja pyhäpäivät kiinni
+        lbl_pre, open_pre, thin_pre = get_stock_session_info(
+            "MSFT", datetime(2026, 12, 8, 12, 0, tzinfo=LOCAL_TZ), nordnet_hours_only=True
+        )
+        self.assertIn("pre-market", lbl_pre)
+        self.assertTrue(open_pre)
+        self.assertTrue(thin_pre)
+
+        lbl_reg, open_reg, thin_reg = get_stock_session_info(
+            "MSFT", datetime(2026, 12, 8, 18, 0, tzinfo=LOCAL_TZ), nordnet_hours_only=True
+        )
+        self.assertIn("USA pääsessio", lbl_reg)
+        self.assertTrue(open_reg)
+        self.assertFalse(thin_reg)
+
+        for closed_dt in (
+            datetime(2026, 12, 8, 1, 0, tzinfo=LOCAL_TZ),   # after-hours
+            datetime(2026, 12, 8, 4, 0, tzinfo=LOCAL_TZ),   # overnight
+            datetime(2026, 12, 25, 18, 0, tzinfo=LOCAL_TZ), # Christmas
+            datetime(2027, 1, 1, 18, 0, tzinfo=LOCAL_TZ),   # New Year's Day
+        ):
+            _, op, _ = get_stock_session_info("MSFT", closed_dt, nordnet_hours_only=True)
+            self.assertFalse(op, f"Expected closed at {closed_dt}")
+
+    def test_nordnet_only_blocks_asia_and_enforces_cooldown_daily_cap_and_ranking(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            hist_path = base / "alert_history.json"
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+
+            stocks = [
+                self._strong_nordnet("7269.T", roic_pct=40.0, recommendation="strong_buy"),
+                self._strong_nordnet("0291.HK", roic_pct=40.0, recommendation="strong_buy"),
+                self._strong_nordnet("086280.KS", roic_pct=40.0, recommendation="strong_buy"),
+                self._strong_nordnet("BADSELL", roic_pct=40.0, recommendation="sell"),
+                self._strong_nordnet("HOLDLOW", roic_pct=18.0, recommendation="hold"),
+                self._strong_nordnet("FOX", roic_pct=22.0, recommendation="strong_buy"),
+                self._strong_nordnet("FOXA", roic_pct=21.0, recommendation="strong_buy"),
+                self._strong_nordnet("BEST1", roic_pct=38.0, recommendation="strong_buy"),
+                self._strong_nordnet("BEST2", roic_pct=30.0, recommendation="buy"),
+            ]
+            # 18:00 EET = USA pääsessio
+            day1 = datetime(2026, 12, 8, 18, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=stocks,
+                    now_local=day1,
+                    history_path=hist_path,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    buy_cooldown_days=30,
+                    max_daily_buy_alerts=3,
+                    skip_sell_consensus=True,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 3)
+                titles = [c.kwargs["title"] for c in mock_send.call_args_list]
+                self.assertIn("OSTOHÄLYTYS: BEST1 (100/100)", titles)
+                self.assertIn("OSTOHÄLYTYS: FOX (100/100)", titles)
+                self.assertIn("OSTOHÄLYTYS: BEST2 (100/100)", titles)
+                for bad_sym in ("7269.T", "0291.HK", "086280.KS", "BADSELL", "FOXA"):
+                    self.assertFalse(any(bad_sym in t for t in titles), f"Should not alert {bad_sym}")
+
+            # 10 pv myöhemmin TYHJÄLLÄ alert_history.jsonilla (actions/cache miss):
+            # BEST1, FOX/FOXA, BEST2 pysyvät cooldownissa data/paper_trades.jsonin ansiosta -> HOLDLOW pääsee läpi!
+            wiped_hist = base / "wiped_history.json"
+            day10 = datetime(2026, 12, 18, 18, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=stocks,
+                    now_local=day10,
+                    history_path=wiped_hist,
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    buy_cooldown_days=30,
+                    max_daily_buy_alerts=3,
+                    skip_sell_consensus=True,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                self.assertIn("HOLDLOW", mock_send.call_args.kwargs["title"])
+
+            # 31 pv myöhemmin cooldown umpeutuu -> BEST1/FOX/BEST2 voivat taas hälyttää
+            day31 = datetime(2027, 1, 8, 18, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=stocks,
+                    now_local=day31,
+                    history_path=base / "wiped_history2.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    buy_cooldown_days=30,
+                    max_daily_buy_alerts=3,
+                    skip_sell_consensus=True,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 3)
+
+    def test_exit_warning_dedup_by_ticker_reason_cooldown_and_sma200_buffer(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+            store = load_paper_trades(paper_path)
+            # Kaksi duplikaatti-paperikauppaa samalle tickerille
+            record_paper_trade(
+                store, "MU", "Micron", 90, 100.0, 500.0,
+                report_filename="2026-12-01-MU.md", now_local=datetime(2026, 12, 1, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            record_paper_trade(
+                store, "MU", "Micron", 90, 100.0, 500.0,
+                report_filename="2026-12-02-MU.md", now_local=datetime(2026, 12, 2, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            # Aasialainen rivi, jonka EI saa hälyttää nordnet_only=True -tilassa
+            record_paper_trade(
+                store, "7269.T", "Suzuki", 100, 2200.0, 500.0,
+                report_filename="2026-12-02-7269.T.md", now_local=datetime(2026, 12, 2, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            save_paper_trades(store, paper_path)
+
+            # 1) Pieni 1 % dippi alle SMA200 -> EI varoitusta
+            tiny_dip = StockMetrics(
+                ticker="MU", name="Micron", price=99.0, change_pct=-1.0,
+                pe_forward=10.0, ev_to_gross_profit=5.0, roic_pct=25.0,
+                net_debt_to_ebitda=0.1, fcf_positive=True, pct_below_52w_high=-15.0,
+                above_sma200=False, sma200=100.0, currency="USD",
+            )
+            day_open = datetime(2026, 12, 8, 18, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[tiny_dip],
+                    now_local=day_open,
+                    history_path=base / "h1.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    exit_warning_cooldown_days=7,
+                    nordnet_hours_only=True,
+                )
+                mock_send.assert_not_called()
+
+            # 2) Selvä >= 5 % murto alle SMA200 -> VAIN 1 varoitus (ei kahta duplikaattikaupasta)
+            clear_break = StockMetrics(
+                ticker="MU", name="Micron", price=94.0, change_pct=-4.0,
+                pe_forward=10.0, ev_to_gross_profit=5.0, roic_pct=25.0,
+                net_debt_to_ebitda=0.1, fcf_positive=True, pct_below_52w_high=-20.0,
+                above_sma200=False, sma200=100.0, currency="USD",
+            )
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[clear_break],
+                    now_local=day_open,
+                    history_path=base / "h2.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    exit_warning_cooldown_days=7,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                self.assertEqual(mock_send.call_args.kwargs["title"], "VAROITUS / LUOPUMISTARKISTUS: MU")
+
+            # 3) Seuraavana päivänä TYHJÄLLÄ historylla, SAMA syy -> estyy 7 pv cooldownilla
+            day_next = datetime(2026, 12, 9, 18, 0, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[clear_break],
+                    now_local=day_next,
+                    history_path=base / "h3_wiped.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    exit_warning_cooldown_days=7,
+                    nordnet_hours_only=True,
+                )
+                mock_send.assert_not_called()
+
+            # 4) Uusi vakava syy (negatiivinen FCF) -> lähtee heti cooldownista huolimatta!
+            new_reason = StockMetrics(
+                ticker="MU", name="Micron", price=93.0, change_pct=-2.0,
+                pe_forward=10.0, ev_to_gross_profit=5.0, roic_pct=25.0,
+                net_debt_to_ebitda=0.1, fcf_positive=False, pct_below_52w_high=-21.0,
+                above_sma200=False, sma200=100.0, currency="USD",
+            )
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[new_reason],
+                    now_local=day_next,
+                    history_path=base / "h4_wiped.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    exit_warning_cooldown_days=7,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                self.assertIn("Negatiivinen vapaa kassavirta", mock_send.call_args.kwargs["body"])
+
+    def test_sticky_evening_digest_fires_after_2000_and_persists_in_paper_trades(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            reports_dir = base / "reports"
+            paper_path = base / "data" / "paper_trades.json"
+            store = load_paper_trades(paper_path)
+            record_paper_trade(
+                store, "MSFT", "Microsoft", 95, 400.0, 500.0,
+                report_filename="2026-12-01-MSFT.md", now_local=datetime(2026, 12, 1, 18, 0, tzinfo=LOCAL_TZ),
+            )
+            save_paper_trades(store, paper_path)
+
+            msft = StockMetrics(ticker="MSFT", name="Microsoft", price=420.0, change_pct=1.0, pe_forward=25.0, roe_pct=30.0)
+            # Arkipäivä klo 22:30 EET (2.5 h GitHub Actions cron-viive) -> lähettää silti iltakatsauksen & päivittää 7d!
+            late_run = datetime(2026, 12, 9, 22, 30, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[msft],
+                    now_local=late_run,
+                    history_path=base / "h1.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    spy_price_fn=lambda: 510.0,
+                    nordnet_only=True,
+                    use_sticky_evening_digest=True,
+                    nordnet_hours_only=True,
+                )
+                self.assertEqual(mock_send.call_count, 1)
+                self.assertEqual(mock_send.call_args.kwargs["title"], "Iltapörssikatsaus (20:00)")
+
+            saved = load_paper_trades(paper_path)
+            self.assertEqual(saved["last_evening_digest_date"], "2026-12-09")
+            self.assertEqual(saved["trades"][0]["return_pct"], 5.0)
+            self.assertEqual(saved["trades"][0]["spy_return_pct"], 2.0)
+            self.assertEqual(saved["trades"][0]["alpha_pct"], 3.0)
+            self.assertIsNotNone(saved["trades"][0]["milestones"]["7d"])
+
+            # Toinen ajo klo 23:15 TYHJÄLLÄ alert_history.jsonilla -> EI tuplakatsausta!
+            later_run = datetime(2026, 12, 9, 23, 15, tzinfo=LOCAL_TZ)
+            with patch.object(tracker, "send_ntfy_message") as mock_send:
+                run_automatic_bot(
+                    topic_url="https://ntfy.sh/test",
+                    stocks=[msft],
+                    now_local=later_run,
+                    history_path=base / "h2_wiped.json",
+                    reports_dir=reports_dir,
+                    publish_reports_fn=lambda paths: True,
+                    paper_trades_path=paper_path,
+                    nordnet_only=True,
+                    use_sticky_evening_digest=True,
+                    nordnet_hours_only=True,
+                )
+                mock_send.assert_not_called()
 
     def test_run_automatic_bot_confirm_stock_fn_gates_and_confirms(self):
         with tempfile.TemporaryDirectory() as tmpdir:

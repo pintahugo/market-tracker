@@ -16,14 +16,23 @@ import random
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.header import Header
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 from zoneinfo import ZoneInfo
 import requests
 
-from universe import ALL_INDICES, ASIA_INDICES, INDEX_ALIASES, INDEX_CATALOG, get_full_universe
+from universe import (
+    ALL_INDICES,
+    ASIA_INDICES,
+    INDEX_ALIASES,
+    INDEX_CATALOG,
+    NORDNET_INDICES,
+    canonical_company_key,
+    get_full_universe,
+    is_nordnet_tradable,
+)
 from market_tracker.market_context import (
     MarketContext,
     MarketContextProvider,
@@ -34,8 +43,11 @@ from market_tracker.paper_trading import (
     PAPER_TRADES_FILE,
     PAPER_TRADING_REPORT_FILENAME,
     append_exit_warning_to_report,
+    classify_exit_reason_key,
     evaluate_exit_warning,
     exit_warning_history_key,
+    has_recent_exit_warning_for_reasons,
+    latest_buy_alert_date_for_ticker,
     load_paper_trades,
     record_paper_trade,
     save_paper_trades,
@@ -50,6 +62,12 @@ MIN_COVERAGE_FOR_BUY = 75.0
 EXCLUDED_TICKERS: set[str] = set()
 
 LOCAL_TZ = ZoneInfo("Europe/Helsinki")
+STOCKHOLM_TZ = ZoneInfo("Europe/Stockholm")
+COPENHAGEN_TZ = ZoneInfo("Europe/Copenhagen")
+OSLO_TZ = ZoneInfo("Europe/Oslo")
+EUROPE_TZ = ZoneInfo("Europe/Berlin")
+LONDON_TZ = ZoneInfo("Europe/London")
+TORONTO_TZ = ZoneInfo("America/Toronto")
 US_ET_TZ = ZoneInfo("America/New_York")
 TOKYO_TZ = ZoneInfo("Asia/Tokyo")
 SEOUL_TZ = ZoneInfo("Asia/Seoul")
@@ -63,7 +81,12 @@ DEFAULT_MAX_REFRESH_PER_RUN = 150
 BULK_PRICE_CHUNK_SIZE = 50
 EVENING_DIGEST_HISTORY_KEY = "__EVENING_DIGEST__"
 DEFAULT_NTFY_TOPIC_URL = "https://ntfy.sh/hugo-pinta-markets"
-DEFAULT_INDICES = ALL_INDICES
+DEFAULT_INDICES = NORDNET_INDICES
+BUY_ALERT_COOLDOWN_DAYS = 30
+MAX_DAILY_BUY_ALERTS = 3
+EXIT_WARNING_COOLDOWN_DAYS = 7
+QUIET_HOURS_START = 22  # 22:00–08:59 EET/EEST ei urgent-hälytyksiä
+QUIET_HOURS_END = 9
 REPORTS_DIR = Path("reports")
 DEFAULT_GITHUB_REPO = "pintahugo/market-tracker"
 DEFAULT_GITHUB_BRANCH = "main"
@@ -160,9 +183,11 @@ def format_pe(val):
 def format_dividend(val):
     if val is None:
         return "N/A"
-    # yfinance voi antaa osingon joko desimaalina (0.045) tai prosenttina (4.5)
-    pct = val * 100 if val < 0.3 else val
-    return f"{pct:.2f} %"
+    # yfinance >= 0.2.x palauttaa dividendYield-arvon valmiiksi prosentteina (esim. 0.07 = 0.07 %, 3.09 = 3.09 %)
+    num = _safe_float(val)
+    if num is None:
+        return "N/A"
+    return f"{num:.2f} %"
 
 def map_recommendation(rec_key):
     """
@@ -318,6 +343,116 @@ def get_us_session_info(now_utc: Optional[datetime] = None) -> tuple[str, bool, 
     return "Huoltotauko (20:00–21:00 ET)", False, True
 
 
+def _easter_date(year: int) -> date:
+    """Laskee läntisen pääsiäispäivän (Anonymous Gregorian -algoritmi, pelkkä stdlib)."""
+    a = year % 19
+    b = year // 100
+    c = year % 100
+    d = b // 4
+    e = b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i = c // 4
+    k = c % 4
+    ell = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * ell) // 451
+    month = (h + ell - 7 * m + 114) // 31
+    day = ((h + ell - 7 * m + 114) % 31) + 1
+    return date(year, month, day)
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    next_month = date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    last_day = next_month - timedelta(days=1)
+    offset = (last_day.weekday() - weekday) % 7
+    return last_day - timedelta(days=offset)
+
+
+def _observed_us_holiday(d: date) -> date:
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def is_market_holiday(symbol: str, dt_local: datetime) -> bool:
+    """Palauttaa True tavallisina pörssin pyhäpäivinä (USA, Pohjoismaat, Eurooppa, Aasia)."""
+    d = dt_local.date()
+    y = d.year
+    sym = (symbol or "").strip().upper()
+    easter = _easter_date(y)
+    good_friday = easter - timedelta(days=2)
+    easter_monday = easter + timedelta(days=1)
+
+    if sym.endswith((".HE", ".ST", ".CO", ".OL")):
+        holidays = {
+            date(y, 1, 1), date(y, 12, 24), date(y, 12, 25), date(y, 12, 26), date(y, 12, 31),
+            good_friday, easter_monday,
+        }
+        if sym.endswith(".HE"):
+            holidays.add(date(y, 1, 6))
+            holidays.add(date(y, 5, 1))
+            holidays.add(date(y, 12, 6))
+        return d in holidays
+
+    if sym.endswith((".DE", ".PA", ".AS", ".BR", ".SW", ".MI", ".MC", ".L")):
+        holidays = {
+            date(y, 1, 1), date(y, 12, 25), date(y, 12, 26),
+            good_friday, easter_monday,
+        }
+        if sym.endswith(".DE"):
+            holidays.update({date(y, 5, 1), date(y, 12, 24), date(y, 12, 31)})
+        return d in holidays
+
+    if sym.endswith(".T"):
+        return d in {date(y, 1, 1), date(y, 1, 2), date(y, 1, 3), date(y, 12, 31)}
+    if sym.endswith((".HK", ".SI", ".TW", ".TWO", ".KS", ".KQ")):
+        return d in {date(y, 1, 1), date(y, 12, 25)}
+
+    # USA (NYSE / NASDAQ) ja Toronto (.TO)
+    us_holidays = {
+        _observed_us_holiday(date(y, 1, 1)),
+        _nth_weekday_of_month(y, 1, 0, 3),   # MLK Day
+        _nth_weekday_of_month(y, 2, 0, 3),   # Presidents Day
+        good_friday,
+        _last_weekday_of_month(y, 5, 0),     # Memorial Day
+        _observed_us_holiday(date(y, 6, 19)),  # Juneteenth
+        _observed_us_holiday(date(y, 7, 4)),   # Independence Day
+        _nth_weekday_of_month(y, 9, 0, 1),   # Labor Day
+        _nth_weekday_of_month(y, 11, 3, 4),  # Thanksgiving
+        _observed_us_holiday(date(y, 12, 25)),
+    }
+    return d in us_holidays
+
+
+def _check_market_session(
+    now_utc: Optional[datetime],
+    tz: ZoneInfo,
+    label_prefix: str,
+    open_min: int,
+    close_min: int,
+    hours_text: str,
+    symbol: str = "",
+) -> tuple[str, bool, bool]:
+    dt_local = (now_utc or datetime.now(ZoneInfo("UTC"))).astimezone(tz)
+    if dt_local.weekday() >= 5:
+        return f"{label_prefix} viikonloppu (markkina kiinni)", False, True
+    if symbol and is_market_holiday(symbol, dt_local):
+        return f"{label_prefix} pyhäpäivä (markkina kiinni)", False, True
+    minutes = dt_local.hour * 60 + dt_local.minute
+    if open_min <= minutes <= close_min:
+        return f"{label_prefix} pääsessio ({hours_text})", True, False
+    return f"{label_prefix} (markkina kiinni)", False, True
+
+
 def _check_asian_session(
     now_utc: Optional[datetime],
     tz: ZoneInfo,
@@ -326,31 +461,59 @@ def _check_asian_session(
     close_min: int,
     hours_text: str,
 ) -> tuple[str, bool, bool]:
-    dt_local = (now_utc or datetime.now(ZoneInfo("UTC"))).astimezone(tz)
-    if dt_local.weekday() >= 5:
-        return f"{label_prefix} viikonloppu (markkina kiinni)", False, True
-    minutes = dt_local.hour * 60 + dt_local.minute
-    if open_min <= minutes <= close_min:
-        return f"{label_prefix} pääsessio ({hours_text})", True, False
-    return f"{label_prefix} (markkina kiinni)", False, True
+    return _check_market_session(now_utc, tz, label_prefix, open_min, close_min, hours_text)
 
 
-def get_stock_session_info(symbol: str, now_utc: Optional[datetime] = None) -> tuple[str, bool, bool]:
+def get_stock_session_info(
+    symbol: str,
+    now_utc: Optional[datetime] = None,
+    nordnet_hours_only: bool = False,
+) -> tuple[str, bool, bool]:
     """
     Palauttaa osakekohtaisen (session_kuvaus, sallitaanko_ostohalytys, onko_ohut_likviditeetti).
-    Tukee Aasian pörssejä (.T, .KS/.KQ, .HK, .TW/.TWO, .SI); muut reititetään US 23/5 -sessiologiikkaan.
+    Tukee Pohjoismaita, Eurooppaa, Kanadaa, Aasiaa sekä USA:n kaupankäyntiaikoja.
+    Kun nordnet_hours_only=True, sallitaan USA:ssa vain Nordnet Suomen tuetut tunnit
+    (pre-market 04:00–09:30 ET + pääsessio 09:30–16:00 ET) ja ohitetaan pyhäpäivät.
     """
     sym = (symbol or "").strip().upper()
+    if sym.endswith(".HE"):
+        return _check_market_session(now_utc, LOCAL_TZ, "Helsinki", 600, 1110, "10:00–18:30 EET", sym)
+    if sym.endswith(".ST"):
+        return _check_market_session(now_utc, STOCKHOLM_TZ, "Tukholma", 540, 1050, "09:00–17:30 CET", sym)
+    if sym.endswith(".CO"):
+        return _check_market_session(now_utc, COPENHAGEN_TZ, "Kööpenhamina", 540, 1020, "09:00–17:00 CET", sym)
+    if sym.endswith(".OL"):
+        return _check_market_session(now_utc, OSLO_TZ, "Oslo", 540, 980, "09:00–16:20 CET", sym)
+    if sym.endswith((".DE", ".PA", ".AS", ".BR", ".SW", ".MI", ".MC")):
+        return _check_market_session(now_utc, EUROPE_TZ, "Eurooppa", 540, 1050, "09:00–17:30 CET", sym)
+    if sym.endswith(".L"):
+        return _check_market_session(now_utc, LONDON_TZ, "Lontoo", 480, 990, "08:00–16:30 UK", sym)
+    if sym.endswith(".TO"):
+        return _check_market_session(now_utc, TORONTO_TZ, "Toronto", 570, 960, "09:30–16:00 ET", sym)
     if sym.endswith(".T"):
-        return _check_asian_session(now_utc, TOKYO_TZ, "Tokio", 540, 930, "09:00–15:30 JST")
+        return _check_market_session(now_utc, TOKYO_TZ, "Tokio", 540, 930, "09:00–15:30 JST", sym)
     if sym.endswith((".KS", ".KQ")):
-        return _check_asian_session(now_utc, SEOUL_TZ, "Soul", 540, 930, "09:00–15:30 KST")
+        return _check_market_session(now_utc, SEOUL_TZ, "Soul", 540, 930, "09:00–15:30 KST", sym)
     if sym.endswith(".HK"):
-        return _check_asian_session(now_utc, HK_TZ, "Hongkong", 570, 960, "09:30–16:00 HKT")
+        return _check_market_session(now_utc, HK_TZ, "Hongkong", 570, 960, "09:30–16:00 HKT", sym)
     if sym.endswith((".TW", ".TWO")):
-        return _check_asian_session(now_utc, TAIPEI_TZ, "Taipei", 540, 810, "09:00–13:30 TST")
+        return _check_market_session(now_utc, TAIPEI_TZ, "Taipei", 540, 810, "09:00–13:30 TST", sym)
     if sym.endswith(".SI"):
-        return _check_asian_session(now_utc, SINGAPORE_TZ, "Singapore", 540, 1020, "09:00–17:00 SGT")
+        return _check_market_session(now_utc, SINGAPORE_TZ, "Singapore", 540, 1020, "09:00–17:00 SGT", sym)
+
+    if nordnet_hours_only:
+        dt_et = (now_utc or datetime.now(ZoneInfo("UTC"))).astimezone(US_ET_TZ)
+        if dt_et.weekday() >= 5:
+            return "Viikonloppu (markkina kiinni)", False, True
+        if is_market_holiday(sym, dt_et):
+            return "USA pyhäpäivä (markkina kiinni)", False, True
+        minutes = dt_et.hour * 60 + dt_et.minute
+        if 570 <= minutes <= 960:
+            return "USA pääsessio (09:30–16:00 ET)", True, False
+        if 240 <= minutes < 570:
+            return "USA pre-market (Nordnet, ohut likviditeetti)", True, True
+        return "Nordnet USA kiinni (jälkikauppa/yö)", False, True
+
     return get_us_session_info(now_utc)
 
 
@@ -1543,6 +1706,109 @@ def is_evening_digest_window(now_local: Optional[datetime] = None) -> bool:
     return dt.hour == 20
 
 
+def _analyst_consensus_rank(rec: Optional[str]) -> int:
+    key = str(rec or "").lower().replace("_", "").replace(" ", "")
+    if "strongbuy" in key:
+        return 4
+    if "buy" in key:
+        return 3
+    if "outperform" in key or "overweight" in key:
+        return 2
+    if "underperform" in key or "underweight" in key or "sell" in key:
+        return -2
+    if "hold" in key or "neutral" in key:
+        return 0
+    return 1  # tuntematon / None ei ohita ostosuositusta muttei myöskään estä
+
+
+def _is_sell_consensus(rec: Optional[str]) -> bool:
+    key = str(rec or "").lower().replace("_", "").replace(" ", "")
+    return any(tag in key for tag in ("sell", "underperform", "underweight"))
+
+
+def _buy_candidate_sort_key(m: StockMetrics, ev: BuyEvaluation) -> tuple:
+    ret_metric = m.roic_pct if m.roic_pct is not None else (m.roe_pct if m.roe_pct is not None else 0.0)
+    return (
+        ev.score,
+        ev.data_coverage_pct,
+        _analyst_consensus_rank(m.recommendation),
+        round(float(ret_metric), 2),
+    )
+
+
+def _buy_alert_on_cooldown(
+    ticker: str,
+    history: dict[str, dict],
+    paper_store: Optional[dict],
+    now_local: datetime,
+    cooldown_days: int,
+) -> bool:
+    """
+    Tarkistaa sekä alert_history.jsonin että pysyvän data/paper_trades.jsonin
+    (mukaan lukien saman yhtiön rinnakkaiset osakesarjat kuten FOX/FOXA).
+    """
+    target_key = canonical_company_key(ticker)
+    today_date = now_local.astimezone(LOCAL_TZ).date()
+    effective_days = max(1, int(cooldown_days))
+
+    for h_key, entry in history.items():
+        if not isinstance(entry, dict) or h_key.startswith("__"):
+            continue
+        if canonical_company_key(h_key) != target_key:
+            continue
+        raw_date = str(entry.get("date", ""))[:10]
+        try:
+            prev_date = date.fromisoformat(raw_date)
+        except ValueError:
+            continue
+        if 0 <= (today_date - prev_date).days < effective_days:
+            return True
+
+    latest_pt = latest_buy_alert_date_for_ticker(paper_store, ticker, canonical_fn=canonical_company_key)
+    if latest_pt is not None and 0 <= (today_date - latest_pt).days < effective_days:
+        return True
+    return False
+
+
+def _count_buy_alerts_sent_today(
+    history: dict[str, dict],
+    paper_store: Optional[dict],
+    now_local: datetime,
+) -> int:
+    today_str, _ = _local_today_and_now(now_local)
+    sent_keys: set[str] = set()
+    for h_key, entry in history.items():
+        if isinstance(entry, dict) and not h_key.startswith("__") and entry.get("date") == today_str:
+            sent_keys.add(canonical_company_key(h_key))
+    if isinstance(paper_store, dict):
+        for trade in paper_store.get("trades", []):
+            if trade.get("date") == today_str:
+                sent_keys.add(canonical_company_key(str(trade.get("ticker", ""))))
+    return len(sent_keys)
+
+
+def is_evening_digest_due(
+    history: dict[str, dict],
+    paper_store: Optional[dict],
+    now_local: Optional[datetime] = None,
+) -> bool:
+    """True arkipäivinä klo 20:00 jälkeen, jos päivän iltakatsausta ei ole vielä lähetetty (sietää cron-viiveet)."""
+    dt = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
+    if dt.weekday() >= 5 or dt.hour < 20:
+        return False
+    today_str = dt.strftime("%Y-%m-%d")
+    if not can_send_evening_digest_today(history, dt):
+        return False
+    if isinstance(paper_store, dict) and paper_store.get("last_evening_digest_date") == today_str:
+        return False
+    return True
+
+
+def _is_quiet_hours(now_local: datetime) -> bool:
+    dt = now_local.astimezone(LOCAL_TZ)
+    return dt.hour >= QUIET_HOURS_START or dt.hour < QUIET_HOURS_END
+
+
 def run_automatic_bot(
     topic_url: str,
     stocks: list[StockMetrics],
@@ -1558,19 +1824,23 @@ def run_automatic_bot(
     paper_trades_path: Optional[Path] = None,
     market_context_fn: Optional[Callable[[StockMetrics], Optional[MarketContext]]] = None,
     spy_price_fn: Optional[Callable[[], Optional[float]]] = None,
+    nordnet_only: bool = False,
+    buy_cooldown_days: int = 1,
+    max_daily_buy_alerts: Optional[int] = None,
+    exit_warning_cooldown_days: int = 1,
+    skip_sell_consensus: bool = False,
+    use_sticky_evening_digest: bool = False,
+    nordnet_hours_only: bool = False,
 ) -> None:
     """
     Täysin automaattinen ajosilmukka:
-    1) Suodattaa seurantalistan EXCLUDED_TICKERS-asetuksen mukaisesti.
-    2) Lähettää erillisen OSTOHÄLYTYKSEN heti (myös yöllä klo 4:00), jos 90/100 toteutuu
-       ilman punaisia lippuja aktiivisen kaupankäynnin aikana (max 1 hälytys / osake / päivä).
-       Jos confirm_stock_fn on annettu, vahvistaa ehdokkaan live-datalla ennen lähetystä.
-       Jos reports_dir on annettu, kirjoittaa Markdown-raportin ja (publish_reports_fn:n avulla)
-       julkaisee sen repoon ennen ntfy-ilmoituksen lähetystä Click-linkkeineen.
-       Jos paper_trades_path on annettu, kirjaa uudet 90+ hälytykset data/paper_trades.jsoniin.
-    3) Tarkistaa paper_trades.jsonin aktiiviset (active) osakkeet exit-/luopumisvaroituksille.
-    4) Lähettää iltapörssikatsauksen automaattisesti klo 20:00–20:59 Suomen aikaa
-       (enintään kerran päivässä, paitsi force_evening_digest=True) ja päivittää paper trading -tuotot.
+    1) Suodattaa seurantalistan EXCLUDED_TICKERS- sekä (nordnet_only=True) Nordnet-tuettujen pörssien mukaan.
+    2) Lähettää enintään max_daily_buy_alerts uutta 90+ OSTOHÄLYTYSTÄ päivässä parhausjärjestyksessä
+       (pysyvä cooldown alert_history.jsonista + data/paper_trades.jsonista, ei tupla-osakesarjoja).
+       Kirjoittaa ja julkaisee Markdown-raportit ennen ntfy-ilmoitusta Click-linkkeineen.
+    3) Tarkistaa paper_trades.jsonin aktiiviset osakkeet yksilöllisesti tickeriä kohden exit-varoituksille
+       (7 pv cooldown samoille varoitussyille kun exit_warning_cooldown_days=7).
+    4) Lähettää iltapörssikatsauksen kerran päivässä klo 20:00 jälkeen ja päivittää paper trading -tuotot.
     """
     current_local = (now_local or datetime.now(LOCAL_TZ)).astimezone(LOCAL_TZ)
     session_label, session_open, thin_liquidity = get_us_session_info(current_local)
@@ -1602,19 +1872,43 @@ def run_automatic_bot(
                 cached_spy_price = None
         return cached_spy_price
 
-    # A. Automaattiset 90+ ostohälytykset (osakekohtainen sessiotarkistus: US 23/5 + Aasia)
-    pending_alerts: list[tuple[StockMetrics, BuyEvaluation, str, bool]] = []
-    for idx, (m, ev) in enumerate(evaluated):
-        if (
-            ev.signal != "OSTA"
-            or ev.score < BUY_SCORE_THRESHOLD
-            or ev.red_flags
-            or not can_send_buy_alert_today(m.ticker, ev.score, history, current_local)
-        ):
-            continue
+    # A. Automaattiset 90+ ostohälytykset (Nordnet-suodatus, cooldown, päiväkatto ja parhausjärjestys)
+    sent_today = _count_buy_alerts_sent_today(history, paper_store, current_local)
+    remaining_today = (
+        None if max_daily_buy_alerts is None else max(0, int(max_daily_buy_alerts) - sent_today)
+    )
 
-        stock_session_label, stock_session_open, stock_thin = get_stock_session_info(m.ticker, current_local)
-        if not stock_session_open:
+    candidate_tuples: list[tuple[int, StockMetrics, BuyEvaluation, str, bool]] = []
+    if remaining_today is None or remaining_today > 0:
+        for idx, (m, ev) in enumerate(evaluated):
+            if nordnet_only and not is_nordnet_tradable(m.ticker):
+                continue
+            if skip_sell_consensus and _is_sell_consensus(m.recommendation):
+                continue
+            if (
+                ev.signal != "OSTA"
+                or ev.score < BUY_SCORE_THRESHOLD
+                or ev.red_flags
+                or _buy_alert_on_cooldown(m.ticker, history, paper_store, current_local, buy_cooldown_days)
+            ):
+                continue
+
+            stock_session_label, stock_session_open, stock_thin = get_stock_session_info(
+                m.ticker, current_local, nordnet_hours_only=nordnet_hours_only
+            )
+            if not stock_session_open:
+                continue
+            candidate_tuples.append((idx, m, ev, stock_session_label, stock_thin))
+
+    candidate_tuples.sort(key=lambda item: _buy_candidate_sort_key(item[1], item[2]), reverse=True)
+
+    pending_alerts: list[tuple[StockMetrics, BuyEvaluation, str, bool]] = []
+    seen_company_keys: set[str] = set()
+    for idx, m, ev, stock_session_label, stock_thin in candidate_tuples:
+        if remaining_today is not None and len(pending_alerts) >= remaining_today:
+            break
+        comp_key = canonical_company_key(m.ticker)
+        if comp_key in seen_company_keys:
             continue
 
         alert_m, alert_ev = m, ev
@@ -1624,6 +1918,8 @@ def run_automatic_bot(
                 continue
             confirmed_ev = evaluate_buy_opportunity(confirmed_m)
             evaluated[idx] = (confirmed_m, confirmed_ev)
+            if skip_sell_consensus and _is_sell_consensus(confirmed_m.recommendation):
+                continue
             if (
                 confirmed_ev.signal != "OSTA"
                 or confirmed_ev.score < BUY_SCORE_THRESHOLD
@@ -1632,6 +1928,7 @@ def run_automatic_bot(
                 continue
             alert_m, alert_ev = confirmed_m, confirmed_ev
 
+        seen_company_keys.add(comp_key)
         pending_alerts.append((alert_m, alert_ev, stock_session_label, stock_thin))
 
     written_reports: dict[str, Path] = {}
@@ -1715,11 +2012,12 @@ def run_automatic_bot(
                 alert_lines.append(f"📄 Paikallinen raportti: reports/{rpath.name}")
 
         alert_body = "\n".join(alert_lines)
+        buy_priority = "default" if (nordnet_hours_only and _is_quiet_hours(current_local)) else "urgent"
         send_ntfy_message(
             topic_url=topic_url,
             title=f"OSTOHÄLYTYS: {alert_m.ticker} ({alert_ev.score}/100)",
             body=alert_body,
-            priority="urgent",
+            priority=buy_priority,
             tags=["rotating_light", "chart_with_upwards_trend"],
             token=token,
             click_url=report_url,
@@ -1737,15 +2035,30 @@ def run_automatic_bot(
         save_alert_history(history, hist_target)
 
     # A2. Exit- / luopumisvaroitukset vain aktiivisille (active) paper trading -osakkeille
+    # Deduplikointi tehdään tickeriä kohden (ei per duplikaattikauppa) ja pysyvästi paper_trades.jsonista.
     exit_warnings_sent = 0
     if paper_store is not None and paper_trades_path is not None:
         eval_by_sym = {m.ticker.strip().upper(): (m, ev) for m, ev in evaluated}
-        pending_exits: list[tuple[dict, StockMetrics, BuyEvaluation, list[str]]] = []
+        latest_active_by_sym: dict[str, dict] = {}
         for trade in paper_store.get("trades", []):
             if trade.get("status") != "active":
                 continue
             sym_u = str(trade.get("ticker", "")).strip().upper()
-            if not sym_u or not can_send_exit_warning_today(sym_u, history, current_local):
+            if not sym_u:
+                continue
+            prev_t = latest_active_by_sym.get(sym_u)
+            if prev_t is None or str(trade.get("date", "")) >= str(prev_t.get("date", "")):
+                latest_active_by_sym[sym_u] = trade
+
+        pending_exits: list[tuple[dict, StockMetrics, BuyEvaluation, list[str]]] = []
+        for sym_u, trade in latest_active_by_sym.items():
+            if nordnet_only and not is_nordnet_tradable(sym_u):
+                continue
+            if nordnet_hours_only:
+                _, stock_open, _ = get_stock_session_info(sym_u, current_local, nordnet_hours_only=True)
+                if not stock_open:
+                    continue
+            if not can_send_exit_warning_today(sym_u, history, current_local):
                 continue
             pair = eval_by_sym.get(sym_u)
             if pair is None:
@@ -1754,12 +2067,20 @@ def run_automatic_bot(
             reasons = evaluate_exit_warning(trade, cand_m, cand_ev)
             if not reasons:
                 continue
+            if has_recent_exit_warning_for_reasons(
+                paper_store, sym_u, reasons, current_local, cooldown_days=exit_warning_cooldown_days
+            ):
+                continue
             if confirm_stock_fn is not None:
                 confirmed_m = confirm_stock_fn(sym_u)
                 if confirmed_m is not None:
                     confirmed_ev = evaluate_buy_opportunity(confirmed_m)
                     reasons = evaluate_exit_warning(trade, confirmed_m, confirmed_ev)
                     if not reasons:
+                        continue
+                    if has_recent_exit_warning_for_reasons(
+                        paper_store, sym_u, reasons, current_local, cooldown_days=exit_warning_cooldown_days
+                    ):
                         continue
                     cand_m, cand_ev = confirmed_m, confirmed_ev
             pending_exits.append((trade, cand_m, cand_ev, reasons))
@@ -1785,6 +2106,7 @@ def run_automatic_bot(
                     "price": round(float(cand_m.price), 4),
                     "return_pct": ret_pct,
                     "reasons": list(reasons),
+                    "reason_keys": [classify_exit_reason_key(r) for r in reasons],
                 })
 
                 if reports_dir is not None:
@@ -1842,17 +2164,23 @@ def run_automatic_bot(
                 exit_warnings_sent += 1
             save_alert_history(history, hist_target)
 
-    # B. Automaattinen iltapörssikatsaus klo 20:00–20:59 Suomen aikaa (max 1x/päivä) + päivittäinen paper trading -päivitys
+    # B. Automaattinen iltapörssikatsaus klo 20:00 jälkeen (max 1x/päivä) + päivittäinen paper trading -päivitys
     digest_sent = False
-    should_send_digest = force_evening_digest or (
-        is_evening_digest_window(current_local)
-        and can_send_evening_digest_today(history, current_local)
-    )
+    today_str, _ = _local_today_and_now(current_local)
+    if use_sticky_evening_digest:
+        should_send_digest = force_evening_digest or is_evening_digest_due(history, paper_store, current_local)
+    else:
+        should_send_digest = force_evening_digest or (
+            is_evening_digest_window(current_local)
+            and can_send_evening_digest_today(history, current_local)
+        )
     if should_send_digest:
         paper_summary_url: Optional[str] = None
         if paper_store is not None and paper_trades_path is not None and paper_store.get("trades"):
             price_map = {m.ticker.strip().upper(): m.price for m, _ in evaluated if m.price and m.price > 0}
             update_paper_trades(paper_store, price_map, _get_spy_price(), current_local)
+            paper_store["last_evening_digest_date"] = today_str
+            paper_store["last_paper_update_date"] = today_str
             save_paper_trades(paper_store, paper_trades_path)
             digest_files: list[Path] = [paper_trades_path]
             if reports_dir is not None:
@@ -1893,6 +2221,24 @@ def run_automatic_bot(
         )
         record_evening_digest_sent(history, current_local)
         digest_sent = True
+    elif (
+        use_sticky_evening_digest
+        and paper_store is not None
+        and paper_trades_path is not None
+        and paper_store.get("trades")
+        and current_local.weekday() < 5
+        and paper_store.get("last_paper_update_date") != today_str
+    ):
+        # Päivitetään paper trading -tuotot ja 7/30/90 pv välietapit myös jos iltakatsaus jäi välistä cron-viiveen vuoksi.
+        price_map = {m.ticker.strip().upper(): m.price for m, _ in evaluated if m.price and m.price > 0}
+        update_paper_trades(paper_store, price_map, _get_spy_price(), current_local)
+        paper_store["last_paper_update_date"] = today_str
+        save_paper_trades(paper_store, paper_trades_path)
+        daily_files: list[Path] = [paper_trades_path]
+        if reports_dir is not None:
+            daily_files.append(write_paper_trading_summary(paper_store, reports_dir, current_local))
+        if publish_reports_fn is not None:
+            publish_reports_fn(daily_files)
 
     save_alert_history(history, hist_target)
 
@@ -2476,9 +2822,12 @@ def main():
     parser.add_argument("--notify", "-n", action="store_true", help="Lähetä perus push-ilmoitus puhelimeen (ntfy.sh)")
     parser.add_argument("--morning", action="store_true", help="🌅 Lähetä aamulähetys — pörssi aukeaa 5min päästä")
     parser.add_argument("--evening", action="store_true", help="🌆 Lähetä iltakatsaus — päivän yhteenveto, voittajat & häviäjät, uutiset")
-    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen sijoitusbotti (OMXH25 + Nasdaq 100 + S&P 500 + Aasia)")
-    parser.add_argument("--evening-digest", action="store_true", help="Pakota klo 20:00 iltapörssikatsauksen lähetys automaattibotilla")
-    parser.add_argument("--universe", type=str, default="all", help="Seurantauniversumi --auto-ajolle: all, default, asia, us tai omxh25,nasdaq100,sp500,nikkei225,hsi,tw50,kospi,sti")
+    parser.add_argument("--auto", action="store_true", help="🤖 Aja automaattinen Nordnet-sijoitusbotti (OMXH25 + Nasdaq 100 + S&P 500)")
+    parser.add_argument("--evening-digest", action="store_true", help="Pakota iltapörssikatsauksen lähetys automaattibotilla")
+    parser.add_argument("--universe", type=str, default="nordnet", help="Seurantauniversumi --auto-ajolle: nordnet (oletus), all, default, asia, us tai indeksilista")
+    parser.add_argument("--allow-non-nordnet", action="store_true", help="Salli hälytykset myös osakkeista, joita ei voi ostaa suoraan Nordnet Suomesta")
+    parser.add_argument("--buy-cooldown-days", type=int, default=BUY_ALERT_COOLDOWN_DAYS, help="Ostohälytyksen cooldown päivinä per yhtiö (oletus 30)")
+    parser.add_argument("--max-daily-alerts", type=int, default=MAX_DAILY_BUY_ALERTS, help="Uusien ostohälytysten enimmäismäärä per päivä (oletus 3)")
     parser.add_argument("--max-refresh", type=int, default=DEFAULT_MAX_REFRESH_PER_RUN, help="Välimuistista päivitettävien osakkeiden enimmäismäärä per ajo (0 = kaikki)")
     parser.add_argument("--topic-url", type=str, default=os.environ.get("NTFY_TOPIC_URL", DEFAULT_NTFY_TOPIC_URL), help="ntfy.sh topic-URL")
     parser.add_argument("--token", type=str, default=os.environ.get("NTFY_TOKEN"), help="Valinnainen ntfy Bearer-token")
@@ -2525,6 +2874,7 @@ def main():
                 return None
 
         ctx_provider = MarketContextProvider()
+        nordnet_mode = not args.allow_non_nordnet
         run_automatic_bot(
             topic_url=args.topic_url,
             stocks=stocks,
@@ -2538,6 +2888,13 @@ def main():
                 sm.ticker, sector=sm.sector, industry=sm.industry
             ),
             spy_price_fn=ctx_provider.get_spy_price,
+            nordnet_only=nordnet_mode,
+            buy_cooldown_days=args.buy_cooldown_days,
+            max_daily_buy_alerts=(args.max_daily_alerts if args.max_daily_alerts > 0 else None),
+            exit_warning_cooldown_days=EXIT_WARNING_COOLDOWN_DAYS,
+            skip_sell_consensus=True,
+            use_sticky_evening_digest=True,
+            nordnet_hours_only=nordnet_mode,
         )
         return
 

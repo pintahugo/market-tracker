@@ -15,6 +15,7 @@ PAPER_TRADES_FILE = Path("data/paper_trades.json")
 PAPER_TRADING_REPORT_FILENAME = "paper-trading.md"
 EXIT_SCORE_THRESHOLD = 65
 EXIT_DRAWDOWN_PCT = -15.0
+EXIT_SMA200_BUFFER_PCT = 5.0
 EXIT_WARNING_HISTORY_PREFIX = "__EXIT_WARNING__:"
 MILESTONE_DAYS: tuple[tuple[str, int], ...] = (("7d", 7), ("30d", 30), ("90d", 90))
 
@@ -330,15 +331,108 @@ def write_paper_trading_summary(
     return target
 
 
+def classify_exit_reason_key(reason: str) -> str:
+    """Tiivistää varoitustekstin vakaaksi syyavaimeksi deduplikointia ja cooldownia varten."""
+    low = (reason or "").lower()
+    if "alle 65/100" in low or "pisteet laskeneet" in low:
+        return "score_below_65"
+    if "negatiivinen vapaa kassavirta" in low or "fcf" in low:
+        return "negative_fcf"
+    if "korkea velkaantuneisuus" in low or "net debt/ebitda" in low:
+        return "high_debt"
+    if "52v huipusta" in low:
+        return "deep_52w_drop"
+    if "sma200" in low:
+        return "below_sma200"
+    if "hälytyshinnasta" in low or "drawdown" in low:
+        return "drawdown_15pct"
+    if "useita punaisia lippuja" in low:
+        return "multiple_red_flags"
+    return low.strip()[:48] or "other"
+
+
+def latest_buy_alert_date_for_ticker(
+    store: Optional[dict],
+    ticker: str,
+    canonical_fn=None,
+) -> Optional[date]:
+    """Palauttaa viimeisimmän paper_trades.json-merkinnän päivämäärän tickerille (tai osakesarjalle)."""
+    if not isinstance(store, dict):
+        return None
+    norm = canonical_fn or (lambda s: (s or "").strip().upper())
+    target_key = norm(ticker)
+    if not target_key:
+        return None
+    latest: Optional[date] = None
+    for trade in store.get("trades", []):
+        if norm(str(trade.get("ticker", ""))) != target_key:
+            continue
+        raw_date = str(trade.get("date", ""))[:10]
+        try:
+            d = date.fromisoformat(raw_date)
+        except ValueError:
+            continue
+        if latest is None or d > latest:
+            latest = d
+    return latest
+
+
+def has_recent_exit_warning_for_reasons(
+    store: Optional[dict],
+    ticker: str,
+    reasons: list[str],
+    now_local: Optional[datetime] = None,
+    cooldown_days: int = 7,
+) -> bool:
+    """
+    True, jos SAMAT varoitussyyt on jo lähetetty tälle tickerille viimeisen cooldown_days pv aikana
+    (pysyvä tarkistus suoraan paper_trades.jsonista, ei riipu actions/cachesta).
+    Uusi, aiemmin näkemätön syy menee aina läpi.
+    """
+    if not isinstance(store, dict) or not reasons or cooldown_days <= 0:
+        return False
+    today_date = _local_now(now_local).date()
+    sym = (ticker or "").strip().upper()
+    current_keys = {classify_exit_reason_key(r) for r in reasons}
+    if not current_keys:
+        return False
+
+    recent_keys: set[str] = set()
+    for trade in store.get("trades", []):
+        if str(trade.get("ticker", "")).strip().upper() != sym:
+            continue
+        for warn in trade.get("warnings") or []:
+            raw_date = str(warn.get("date", ""))[:10]
+            try:
+                w_date = date.fromisoformat(raw_date)
+            except ValueError:
+                continue
+            age = (today_date - w_date).days
+            if 0 <= age < cooldown_days:
+                saved_keys = warn.get("reason_keys")
+                if isinstance(saved_keys, list) and saved_keys:
+                    recent_keys.update(str(k) for k in saved_keys)
+                else:
+                    for wr in warn.get("reasons") or []:
+                        recent_keys.add(classify_exit_reason_key(str(wr)))
+
+    return current_keys.issubset(recent_keys)
+
+
 def evaluate_exit_warning(trade: dict, m, ev) -> list[str]:
     """
     Tarkistaa aktiivisen (active) paper trading -osakkeen luopumis- ja varoitusehdot:
     1) pisteet < 65/100 (kun datakattavuus >= 50 %), TAI
-    2) uusi vakava punainen lippu, TAI
+    2) uusi vakava punainen lippu (FCF < 0, velka > 3.5x, -45 % huipusta tai selvä >= 5 % lasku alle SMA200:n), TAI
     3) kurssi laskenut >= 15 % paper trading -hälytyshinnasta.
     """
     if trade.get("status") != "active":
         return []
+
+    entry_price = trade.get("entry_price")
+    drawdown_pct: Optional[float] = None
+    if entry_price is not None and entry_price > 0 and m.price is not None and m.price > 0:
+        drawdown_pct = ((m.price - float(entry_price)) / float(entry_price)) * 100.0
 
     reasons: list[str] = []
     if ev.data_coverage_pct >= 50.0 and ev.score < EXIT_SCORE_THRESHOLD:
@@ -355,7 +449,14 @@ def evaluate_exit_warning(trade: dict, m, ev) -> list[str]:
         severe_flags.append(
             f"Uusi vakava punainen lippu: Syvä lasku 52v huipusta ({m.pct_below_52w_high:.1f} %)"
         )
-    if m.above_sma200 is False:
+    sma200_val = getattr(m, "sma200", None)
+    if sma200_val is not None and sma200_val > 0 and m.price is not None and m.price > 0:
+        pct_vs_sma200 = ((m.price - float(sma200_val)) / float(sma200_val)) * 100.0
+        if pct_vs_sma200 <= -EXIT_SMA200_BUFFER_PCT:
+            severe_flags.append(
+                f"Uusi vakava punainen lippu: Kurssi selvästi alle SMA200-trendin ({pct_vs_sma200:+.1f} %)"
+            )
+    elif m.above_sma200 is False and drawdown_pct is not None and drawdown_pct <= -EXIT_SMA200_BUFFER_PCT:
         severe_flags.append("Uusi vakava punainen lippu: Kurssi laskenut alle SMA200-trendin")
 
     if severe_flags:
@@ -363,13 +464,10 @@ def evaluate_exit_warning(trade: dict, m, ev) -> list[str]:
     elif len(ev.red_flags) >= 2:
         reasons.append(f"Useita punaisia lippuja: {', '.join(ev.red_flags)}")
 
-    entry_price = trade.get("entry_price")
-    if entry_price is not None and entry_price > 0 and m.price is not None and m.price > 0:
-        drawdown_pct = ((m.price - float(entry_price)) / float(entry_price)) * 100.0
-        if drawdown_pct <= EXIT_DRAWDOWN_PCT:
-            reasons.append(
-                f"Kurssi laskenut {drawdown_pct:.1f} % hälytyshinnasta ({float(entry_price):.2f} -> {m.price:.2f})"
-            )
+    if drawdown_pct is not None and drawdown_pct <= EXIT_DRAWDOWN_PCT:
+        reasons.append(
+            f"Kurssi laskenut {drawdown_pct:.1f} % hälytyshinnasta ({float(entry_price):.2f} -> {m.price:.2f})"
+        )
 
     return reasons
 

@@ -1124,15 +1124,55 @@ INDEX_CATALOG: dict[str, tuple[str, tuple[tuple[str, str], ...]]] = {
 }
 
 ASIA_INDICES: tuple[str, ...] = ("nikkei225", "hsi", "tw50", "kospi", "sti")
+NORDNET_INDICES: tuple[str, ...] = ("omxh25", "nasdaq100", "sp500")
 ALL_INDICES: tuple[str, ...] = (
     "omxh25", "nasdaq100", "sp500", "nikkei225", "hsi", "tw50", "kospi", "sti"
 )
 INDEX_ALIASES: dict[str, tuple[str, ...]] = {
+    "nordnet": NORDNET_INDICES,
     "asia": ASIA_INDICES,
     "us": ("nasdaq100", "sp500"),
     "europe": ("omxh25",),
     "fi": ("omxh25",),
 }
+
+# Pörssit, joiden suoria osakkeita voi ostaa Nordnet Suomesta käsin.
+# Pisteettömät USA-listaukset (NYSE / NASDAQ, ml. ADR:t kuten TSM, ASML, PDD) ovat myös tuettuja.
+NORDNET_EXCHANGE_SUFFIXES: tuple[str, ...] = (
+    ".HE", ".ST", ".CO", ".OL",
+    ".DE", ".L", ".PA", ".AS", ".BR", ".SW", ".MI", ".MC",
+    ".TO",
+)
+
+# Saman yhtiön rinnakkaiset osakesarjat, jotta samasta yhtiöstä ei lähde tuplailmoitusta.
+SHARE_CLASS_CANONICAL: dict[str, str] = {
+    "FOXA": "FOX",
+    "FOX": "FOX",
+    "GOOGL": "GOOG",
+    "GOOG": "GOOG",
+    "NWSA": "NWS",
+    "NWS": "NWS",
+    "BRK-A": "BRK",
+    "BRK-B": "BRK",
+    "BF-A": "BF",
+    "BF-B": "BF",
+}
+
+
+def is_nordnet_tradable(symbol: str) -> bool:
+    """True, jos osakkeen voi ostaa suoraan Nordnet Suomen osakevälityksestä."""
+    sym = normalize_yahoo_symbol(symbol)
+    if not sym:
+        return False
+    if "." not in sym:
+        return True
+    return sym.endswith(NORDNET_EXCHANGE_SUFFIXES)
+
+
+def canonical_company_key(symbol: str) -> str:
+    """Yhdistää saman yhtiön eri osakesarjat (esim. FOX/FOXA, GOOG/GOOGL) samaan avaimeen."""
+    sym = normalize_yahoo_symbol(symbol)
+    return SHARE_CLASS_CANONICAL.get(sym, sym)
 
 
 def normalize_yahoo_symbol(symbol: str, suffix: str = "") -> str:
